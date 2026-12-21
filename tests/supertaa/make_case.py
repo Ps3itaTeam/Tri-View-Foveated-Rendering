@@ -10,7 +10,7 @@
 import sys, os, json, numpy as np
 import resolvers as R
 
-CPP_DEFAULTS = dict(scale=2, filter_scale=1.0, stability=5.0, clip_gamma=1.0, motion_reduce=0.25, depth_reject=0.10, history_sharpness=0.5,
+CPP_DEFAULTS = dict(scale=2, filter_scale=1.0, stability=1.950, clip_gamma=1.0, motion_reduce=0.25, depth_reject=0.10, history_sharpness=0.5,
                     sharpen=0.30, luma_weight=1, dering=1, nearest_sample=0, box_resolve=1, follow=1, follow_threshold=1.0, follow_memory=0.5,
                     fl_count=5, fl_alln=8, fl_cap=0.04, protect=1, protect_range=1.5, protect_spark=2.5, protect_memory=1.5, arrive=1, out_ratio=1.0,
                     debug_view=0, out_10bit=0)

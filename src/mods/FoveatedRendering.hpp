@@ -249,7 +249,7 @@ private:
     // ([UPSCALING MENU fix91 19.11.2026] always 2, see on_config_load: the choice is no longer in the menu)
     // [SUPER TAA 16.11.2026] its settings (see quadview::SuperTaaSettings for the meaning and defaults)
     const ModCombo::Ptr m_staa_scale{ModCombo::create(generate_name("QuadViewSuperTAA_HistoryScale"), {"1x (lighter)", "2x (sharper and steadier)"}, 1)};
-    const ModSlider::Ptr m_staa_stability{ModSlider::create(generate_name("QuadViewSuperTAA_Stability"), 2.0f, 16.0f, 5.0f)};
+    const ModSlider::Ptr m_staa_stability{ModSlider::create(generate_name("QuadViewSuperTAA_Stability_V2"), 1.0f, 16.0f, 1.950f)};
     // [PERIPHERY fix82 17.11.2026] the same for the periphery's supersampling TAA (see quadview::Settings::periphery_stability)
     const ModSlider::Ptr m_periphery_stability{ModSlider::create(generate_name("QuadViewPeripheryStability"), 2.0f, 16.0f, 10.0f)};
     const ModSlider::Ptr m_staa_hist_sharp{ModSlider::create(generate_name("QuadViewSuperTAA_HistorySharpness"), 0.0f, 1.0f, 0.50f)};

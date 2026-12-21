@@ -3797,7 +3797,7 @@ ID3D12Resource* TemporalUpscaler::periphery_super_taa(ID3D12Device* device, ID3D
                 // history itself (scale 1 of an image twice as large), the other its 2 : 1 reduction
                 sp.s.scale = ss == 2 ? 1u : 2u;
                 sp.s.filter_scale = st.filter_scale;
-                sp.s.stability = settings.periphery_stability; // [PERIPHERY fix82 17.11.2026] its own (10; the fovea's is 5)
+                sp.s.stability = settings.periphery_stability; // [PERIPHERY fix82 17.11.2026] its own (10; the fovea's is 1.950)
                 sp.s.clip_gamma = st.clip_gamma;
                 sp.s.motion_reduce = st.motion_reduce;
                 sp.s.depth_reject = st.depth_reject;

@@ -580,7 +580,7 @@ struct FoveaTaaSettings {
 // defaults)
 struct SuperTaaSettings {
     int scale{2};                  // history texels per fovea pixel and axis: 1 or 2
-    float stability{5.0f};         // weight a settled history holds (higher = steadier, slower to follow)
+    float stability{1.950f};       // weight a settled history holds (higher = steadier, slower to follow)
     float history_sharpness{0.5f}; // history resampling sharper than Catmull-Rom by this much
     float sharpen{0.30f};          // RCAS on the result (0 = off)
     // [fix77 16.11.2026] the history follows what changes:
@@ -762,7 +762,7 @@ struct Settings {
     bool periphery_warm_super{false};
     bool guard_warm{false};
     // [PERIPHERY fix82 17.11.2026] the stability of the periphery's supersampling TAA (the accumulated weight a settled
-    // history holds; the fovea's is super_taa.stability, 5). RE7 captures of 17.11.2026 16:0x through the reference model
+    // history holds; the fovea's is super_taa.stability, 1.950). RE7 captures of 17.11.2026 16:0x through the reference model
     // (tests/supertaa/periphery_stability.py; capture 03, the head still): with 10 the anti-aliased wide view's flicker
     // is 12 % lower at its own texels and 26 % / 29 % lower over one / two pixels of the wide view (what the periphery of
     // the eye sees), its detail the same (0.0213 against 0.0215); 16 adds little (30 % / 33 %). With the head moving

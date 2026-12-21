@@ -80,7 +80,7 @@ struct SuperTAA {
     struct Settings {
         uint32_t scale{2};             // history texels per fovea pixel and axis: 1 or 2
         float filter_scale{1.0f};      // rebuild of the current frame: its Gaussian sigma (see sigma_px) times this
-        float stability{5.0f};         // accumulated weight a settled history holds (higher = steadier, slower)
+        float stability{1.950f};       // accumulated weight a settled history holds (higher = steadier, slower)
         float clip_gamma{1.0f};        // neighbourhood clip: mean +- gamma * sigma
         float motion_reduce{0.25f};    // history weight lowered by up to this fraction at 24 px of motion per frame
         float depth_reject{0.10f};     // hidden in the last frame: something nearer by more than this fraction (0 = off)
