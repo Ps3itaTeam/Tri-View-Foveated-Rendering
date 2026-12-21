@@ -168,6 +168,7 @@ Most of these are tuned for my setup. If something looks wrong or runs badly on 
 
 | Option | Try this if… |
 |---|---|
+| **Steadiness (higher = calmer, slower to react)** | This SuperTAA slider ranges from **1 to 16** (default **1.950**). **Lower** it to reduce ghosting and trails while moving; the image may shimmer or flicker more. **Raise** it to reduce shimmer and temporal aliasing by keeping more history; the image can leave stronger trails and take longer to react to changes. It is a trade-off, so no setting removes both artifacts completely. |
 | **Faster image output to the headset** | Wrong colors or a black image in the headset → turn it **off**. |
 | **Faster frame start for the mods** | Stutters or problems with other mods → turn it **off**. |
 | **Small game window (faster)** | You record or stream the PC window → turn it **off**. |
