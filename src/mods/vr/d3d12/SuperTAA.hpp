@@ -54,6 +54,16 @@
 //   encode      fovea size    history -> display-encoded image (1 : 1 or 2 : 1)
 //   sharpen     fovea size    RCAS on the encoded image -> the fovea image (left out with sharpening 0)
 //
+// [CRISP fix171 22.12.2026] The new kind (Settings::crisp, the fovea's; the periphery keeps the one above). RE4 dumps of
+// 22.12.2026 (trees, grass, ivy): the motion vectors do not hold what the wind moves, the brightest points lost 2 - 16 % of
+// their light, 45 - 72 % of the frame's fine contrast was left. What is different:
+//   * every 8 x 8 pixels measure the motion that is left between the history and the frame, and the history is fetched
+//     along it (ANALYZE_SHADER, CRISP): leaves and branches in the wind are followed instead of smeared;
+//   * the light is averaged as it is (no weight by brightness), the history's resampling is not held in the range of the four
+//     texels (the clip box holds it), the longer memory of what flickers is only for what stands still;
+//   * encoding and sharpening are one pass ("finish"), on the square roots of the linear light.
+// Both kinds use the same images: the choice can change from one frame to the next.
+//
 // The reference of every pass is the numpy model the GPU test compares it with (tests/supertaa).
 //
 // [fix80 17.11.2026] A second instance anti-aliases the shared wide view (the periphery) instead of d3d12::LightTAA
@@ -72,6 +82,9 @@
 #include <d3d12.h>
 
 #include "ComPtr.hpp"
+#include <future>
+
+#include "ScopeLens.hpp"
 #include "UiMotion.hpp" // [UI MOTION fix125]
 
 namespace d3d12 {
@@ -125,6 +138,11 @@ struct SuperTAA {
         float af_clip_floor{0.03f};
         // ---- things that arrive (see the head of this file; needs the depth) ----
         bool arrive{true};             // off: fix78 (what a fly leaves behind is protected: a dotted trail)
+        // ---- [CRISP fix171 22.12.2026] the new kind (see "the new kind" at the head of this file): off = the one of fix170 ----
+        // Of the settings above it takes the stability, and what is not about the picture's sharpness and light; those are its
+        // own (dispatch).
+        bool crisp{false};
+        float crisp_sharpen{0.35f};    // its sharpening (0 = off)
     };
 
     struct Params {
@@ -156,6 +174,40 @@ struct SuperTAA {
         ID3D12Resource* ui_hud{nullptr};
         ID3D12Resource* ui_fin{nullptr};
         UiMotion::Block ui_motion{};
+
+        // [SCOPE LENS fix160/fix161 22.12.2026] The lens of a scope shows another camera's picture, which does not move with
+        // the lens: its pixels get no history. Found in the depth, with the scope camera's place and axes (view space,
+        // metres) and the lens as measured (ScopeLens.hpp): see LENS_SHADER. Needs depth and depth_k.
+        struct Lens {
+            bool valid{false};
+            bool show{false};   // test: what was found is marked (green the measured lens, orange before the first measurement)
+            float axis_pos[3]{};
+            float axis_dir[3]{};
+            float side[3]{};
+            float up[3]{};
+            float ray[4]{};     // point = distance * (ndc.x * ray[0] + ray[2], ndc.y * ray[1] + ray[3], back)
+            float back{-1.0f};
+            ScopeLens known{};
+            float aa{0.0f};     // [SCOPE AA fix162] this frame's samples smoothed along the edges: 0 = off .. 1
+            float margin_r{0.0008f}; // (a map cell is 1 mm: the radius comes out a little small)
+            float margin_h{0.002f};
+            int64_t measure_frame{-1}; // >= 0: this view is measured (take_lens_map gives the map some frames later)
+
+            // [SCOPE PICTURE fix165 22.12.2026] the picture in the lens, anti-aliased along its own motion (ScopeMotion.hpp gives
+            // the numbers; see PICTURE_SHADER). Without it: this frame's samples alone (aa).
+            struct Picture {
+                bool on{false};
+                bool carried{false};   // m, k and k_prev lead to the frame picture_frame() gave
+                float m[3][3]{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+                float k{0.0f};
+                float k_prev{0.0f};
+                float frames{8.0f};    // the most frames the history counts for
+                float sharp{0.0f};     // 0..1
+                uint32_t lens{0};      // another number: another lens, everything starts again
+                uint32_t id{0};        // comes back with what was found (take_found)
+                int64_t frame{-1};
+            } picture{};
+        } lens{};
     };
 
     // color / motion / depth: engine copies at the render size resting in in_state (depth may be null: no dilation, no
@@ -174,6 +226,13 @@ struct SuperTAA {
     // [UI MOTION fix125] the analyze pass with the interface's motion made with the others (prepare); otherwise with the
     // first dispatch that asks for it
     void set_ui_motion(bool wanted) { m_um_wanted = wanted; }
+    // [SCOPE START fix167 22.12.2026] what a scope needs is made by a thread of its own when the passes are set up (prepare):
+    // made at the first look through a scope, the driver's compiling held the game for 0.4 s. 0 = not, 1 = the lens's passes, 2 = and
+    // its picture
+    void set_scope(int wanted) { m_scope_wanted = wanted; }
+    // [CRISP fix171] the new kind's passes made with the others (prepare)
+    void set_crisp(bool wanted) { m_crisp_wanted = wanted; }
+    bool last_crisp() const { return m_last_crisp; }
     // whether the last dispatch ran with the interface's motion
     bool last_ui_motion() const { return m_last_ui_motion; }
     uint32_t slots() const { return m_slots; }
@@ -262,6 +321,78 @@ struct SuperTAA {
         float lz[4];        // encode pass: Lanczos pairs (position a, weight a, position b, weight b)
     };
 
+    struct LensK { // [SCOPE LENS fix160]
+        uint32_t size[2];
+        float jitter[2];
+        float depth_k[4];
+        float ray[4];
+        float axis_pos[3];
+        float back;
+        float axis_dir[3];
+        uint32_t flags; // 1 = mark what is found, 2 = the lens is known
+        float side[3];
+        float radius;
+        float up[3];
+        float tol;
+        float lens[4];
+        float tilt[2];
+        float aa;
+        float pad;
+        uint32_t first[2]; // [fix166] the first pixel looked at
+        uint32_t pad2[2];
+    };
+
+    struct PictureK { // [SCOPE PICTURE fix165]
+        uint32_t size[2];
+        float jitter[2];
+        float ray[4];
+        float axis_pos[3];
+        float back;
+        float axis_dir[3];
+        float half;
+        float side[3];
+        float n;
+        float up[3];
+        float foot;
+        float lens[4];
+        float tilt[2];
+        float k;
+        float k_prev;
+        float m0[3];
+        uint32_t flags; // 1 = no history, 2 = nothing known of the glass, 4 = the finer match
+        float m1[3];
+        float cap;
+        float m2[3];
+        float radius;
+        uint32_t rect[2];
+        uint32_t hist[2];
+        float sharp;
+        float pad[3];
+    };
+
+    // [SCOPE PICTURE fix165] a shift of the lens's picture as it was measured: metres on the glass from this frame's place to
+    // the one in the frame before
+    struct Found {
+        int64_t frame{-1};
+        uint32_t id{0};
+        float metres[2]{};
+        float metres_per_texel{0.0f};
+        float least{0.0f}; // how badly the best shift fits, and all of them on average
+        float mean{0.0f};
+        uint32_t points{0};
+        bool good{false};
+    };
+
+    bool take_found(int64_t frame, Found& out);
+    // the frame the picture of this lens is of (-1: none yet); one picture for both eyes (it lies on the glass)
+    int64_t picture_frame(uint32_t lens) const;
+    bool last_picture() const { return m_last_picture; }
+
+    // [SCOPE LENS fix161] CPU: the next finished map of a measurement (ScopeLens::measure), or null
+    const uint32_t* take_lens_map(int64_t frame);
+
+    static constexpr uint32_t LENS_K = sizeof(LensK) / 4;
+    static constexpr uint32_t PICTURE_K = sizeof(PictureK) / 4;
     static constexpr uint32_t ANALYZE_K = sizeof(AnalyzeK) / 4;
     static constexpr uint32_t ACCUMULATE_K = sizeof(AccumulateK) / 4;
     static constexpr uint32_t RESOLVE_K = sizeof(ResolveK) / 4;
@@ -269,8 +400,12 @@ struct SuperTAA {
     // the shaders' source (the GPU test compiles and reflects them)
     static const char* analyze_source();
     static std::string analyze_ui_motion_source(); // [UI MOTION fix125] the analyze pass with the interface's motion
+    static std::string analyze_crisp_source(bool ui_motion); // [CRISP fix171]
     static const char* accumulate_source();
     static const char* resolve_source();
+    static const char* lens_source(); // [SCOPE LENS fix160]
+    static const char* picture_source(); // [SCOPE PICTURE fix165] (each pass with its own macro)
+    bool last_lens() const { return m_last_lens; }
 
 private:
     // two dispatches per frame (the two fovea views), lists three frames deep
@@ -285,14 +420,26 @@ private:
     // sharpen: t0 encoded, t1 guide, t2 history, t3 split source, t4 statistics, t5 distances and release, u0 fovea image
     //          [UI MOTION fix125] the pass with the interface's motion: t6 the view's copy without GUI, t7 with GUI,
     //          t8 the motion's block between them (9 SRVs, then the UAVs)
-    static constexpr uint32_t D_ANALYZE = 15;
+    //          [CRISP fix171] with the measured motion: t9 last frame's, u6 this frame's (10 SRVs, then 7 UAVs)
+    static constexpr uint32_t D_ANALYZE = 17;
     static constexpr uint32_t D_ACCUMULATE = 7;
     static constexpr uint32_t D_ENCODE = 2;
     static constexpr uint32_t D_SHARPEN = 7;
-    static constexpr uint32_t DESCRIPTORS_PER_DISPATCH = D_ANALYZE + D_ACCUMULATE + D_ENCODE + D_SHARPEN;
+    static constexpr uint32_t D_LENS = 4; // [SCOPE LENS fix160] t0 depth, u0 guide, u1 linear, u2 map
+    static constexpr uint32_t DESCRIPTORS_PER_DISPATCH = D_ANALYZE + D_ACCUMULATE + D_ENCODE + D_SHARPEN + D_LENS;
 
     bool setup(ID3D12Device* device);
     bool ensure_ui_motion(ID3D12Device* device); // [UI MOTION fix125]
+    bool ensure_crisp(ID3D12Device* device);     // [CRISP fix171]
+    bool ensure_flow(ID3D12Device* device, uint32_t in_w, uint32_t in_h);
+    bool ensure_lens(ID3D12Device* device);      // [SCOPE LENS fix160]
+    // [SCOPE PICTURE fix165]
+    bool ensure_picture(ID3D12Device* device);
+    void reset_picture();
+    static bool lens_rect(const Params& p, float reach, uint32_t w, uint32_t h, uint32_t rect[4], float* px_per_metre);
+    void run_picture(ID3D12Device* device, ID3D12GraphicsCommandList* cmd, float jitter_x, float jitter_y, const Params& p, const uint32_t rect[4], float px_per_metre,
+        ID3D12Resource* hist_out, PictureK& k);
+    void draw_picture(ID3D12GraphicsCommandList* cmd, ID3D12Resource* hist_out, const PictureK& k);
     bool ensure_images(ID3D12Device* device, uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h, uint32_t scale);
 
     ComPtr<ID3D12RootSignature> m_root_analyze{};
@@ -305,9 +452,70 @@ private:
     ComPtr<ID3D12PipelineState> m_pso_sharpen{};
     ComPtr<ID3D12RootSignature> m_root_analyze_um{}; // [UI MOTION fix125] the analyze pass with the interface's motion
     ComPtr<ID3D12PipelineState> m_pso_analyze_um{};
+    // [CRISP fix171] the analyze pass that measures the motion (without and with the interface's) and the one last pass
+    ComPtr<ID3D12RootSignature> m_root_analyze_crisp{};
+    ComPtr<ID3D12PipelineState> m_pso_analyze_crisp[2]{};
+    ComPtr<ID3D12PipelineState> m_pso_finish{};
+    ComPtr<ID3D12Resource> m_flow[2][2]{}; // [eye][ping-pong] R16G16B16A16_FLOAT, a texel per 8 x 8 pixels, rest in UNORDERED_ACCESS
+    uint32_t m_flow_w{0};
+    uint32_t m_flow_h{0};
+    uint32_t m_flow_slots{0};
+    bool m_flow_valid[2]{};
+    bool m_crisp_wanted{false};
+    bool m_crisp_failed{false};
+    bool m_last_crisp{false};
     bool m_um_wanted{false};
     bool m_um_failed{false};
     bool m_last_ui_motion{false};
+    ComPtr<ID3D12RootSignature> m_root_lens{}; // [SCOPE LENS fix160]
+    ComPtr<ID3D12PipelineState> m_pso_lens{};
+    ComPtr<ID3D12PipelineState> m_pso_lens_map{}; // [SCOPE LENS fix161] the measurement
+    static constexpr uint32_t LENS_MAP_BYTES = ScopeLens::N * ScopeLens::N * 4;
+    static constexpr uint32_t LENS_MAPS = 4;
+    ComPtr<ID3D12Resource> m_lens_map{};
+    ComPtr<ID3D12Resource> m_lens_empty{};
+    ComPtr<ID3D12Resource> m_lens_rb{};
+    const uint8_t* m_lens_mapped{nullptr};
+    std::array<int64_t, LENS_MAPS> m_lens_map_frame{-1, -1, -1, -1};
+    uint32_t m_lens_map_next{0};
+    bool m_lens_failed{false};
+    bool m_last_lens{false};
+
+    // [SCOPE PICTURE fix165 22.12.2026] the picture in the lens: images that lie on the glass, made when a scope is first used
+    // (all rest in UNORDERED_ACCESS)
+    static constexpr uint32_t PIC_N = 512; // texels per side (over the lens about one and a quarter per pixel at an ordinary distance)
+    enum PicPass : uint32_t { PIC_MATCH = 0, PIC_PICK, PIC_LOCAL, PIC_ACCUM, PIC_DRAW, PIC_PASSES };
+    static constexpr uint32_t PIC_SRVS = 6;
+    static constexpr uint32_t PIC_UAVS = 5;
+    static constexpr uint32_t PIC_BUF_BYTES = 1024;
+    static constexpr uint32_t PIC_AT_BEST = 512;
+    static constexpr uint32_t PIC_FOUND_BYTES = 32;
+    static constexpr uint32_t PIC_FOUND = 12;
+    ComPtr<ID3D12RootSignature> m_root_pic{};
+    ComPtr<ID3D12PipelineState> m_pso_pic[PIC_PASSES]{};
+    ComPtr<ID3D12DescriptorHeap> m_pic_heap{};
+    ComPtr<ID3D12Resource> m_pic_past[2]{};  // [ping-pong] the moving picture: rgb linear, a = weight
+    ComPtr<ID3D12Resource> m_pic_glass[2]{}; // ... the mean along the glass
+    ComPtr<ID3D12Resource> m_pic_still[2]{}; // ... what stands on it
+    ComPtr<ID3D12Resource> m_pic_show{};     // per frame: the picture with the reticle, as pic_draw takes it
+    ComPtr<ID3D12Resource> m_pic_shift{};       // per frame: the small shifts, one per 8 x 8 texels
+    ComPtr<ID3D12Resource> m_pic_buf{};         // the matches' costs and the shift found
+    ComPtr<ID3D12Resource> m_pic_rb{};          // ... for the CPU
+    const uint8_t* m_pic_mapped{nullptr};
+    std::array<Found, PIC_FOUND> m_pic_found{};
+    uint32_t m_pic_found_next{0};
+    uint32_t m_pic_ring{0};
+    uint32_t m_pic_at{0};
+    int64_t m_pic_frame{-1};
+    int64_t m_pic_lens{-1};
+    uint32_t m_pic_groups[2]{};
+    D3D12_GPU_DESCRIPTOR_HANDLE m_pic_table{};
+    bool m_pic_ready{false};
+    bool m_pic_failed{false};
+    bool m_last_picture{false};
+    bool scope_ready(); // false while the thread is at it
+    int m_scope_wanted{0};
+    std::future<void> m_scope_warm{}; // (last: ends before the rest goes)
     ComPtr<ID3D12DescriptorHeap> m_heap{};
 
     ComPtr<ID3D12Resource> m_hist[2][2]{};  // [eye][ping-pong] R16G16B16A16_FLOAT, history size, rest in UNORDERED_ACCESS
@@ -350,5 +558,6 @@ private:
 static_assert(sizeof(SuperTAA::AnalyzeK) == 34 * 4);
 static_assert(sizeof(SuperTAA::AccumulateK) == 16 * 4);
 static_assert(sizeof(SuperTAA::ResolveK) == 12 * 4);
+static_assert(sizeof(SuperTAA::PictureK) == 52 * 4);
 
 } // namespace d3d12

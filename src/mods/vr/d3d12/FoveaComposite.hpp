@@ -828,6 +828,9 @@ struct EyeCompose {
         float light_limit{0.0f};
         bool light_add_only{false};
         bool light_auto{false}; // [AUTO LIGHT 14.11.2026] blocks judged by agreement with the light around them, gaps left out
+        // [SCOPE NEAR fix170 22.12.2026] with a rifle scope at the eye: the blocks beside what the wide view did not see do not
+        // count either, and the light fades out where hardly any block counts
+        bool light_gaps_out{false};
         // [VIEW DIFFERENCE 01.11.2026] measure how different fovea and periphery are (blocks of 16 px), read with view_metric
         bool view_metric{false};
         uint32_t gain_slot{0};

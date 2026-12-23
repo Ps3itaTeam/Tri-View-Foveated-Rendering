@@ -136,7 +136,7 @@ int main(int argc, char** argv) {
     run<d3d12::GuiMap>("GuiMap", dev.Get());
     run<d3d12::EyeCompose>("EyeCompose", dev.Get(), [](d3d12::EyeCompose&, ID3D12Device*) { d3d12::eye_compose_generator_texts(); });
     run<d3d12::FoveaLinear>("FoveaLinear", dev.Get());
-    run<d3d12::SuperTAA>("SuperTAA", dev.Get(), [](d3d12::SuperTAA& p, ID3D12Device* d) { p.ensure_ui_motion(d); });
+    run<d3d12::SuperTAA>("SuperTAA", dev.Get(), [](d3d12::SuperTAA& p, ID3D12Device* d) { p.ensure_ui_motion(d); p.ensure_crisp(d); p.ensure_lens(d); p.ensure_picture(d); });
     run<d3d12::SharpenPass>("SharpenPass", dev.Get());
     run<d3d12::PostPass>("PostPass", dev.Get());
     run<d3d12::SmaaPass>("SmaaPass", dev.Get());

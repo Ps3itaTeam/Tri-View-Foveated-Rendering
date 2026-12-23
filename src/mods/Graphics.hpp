@@ -292,6 +292,10 @@ private:
 #endif
 
 #ifdef RE4
+public:
+    bool is_scope_tweaks() const { return m_scope_tweaks->value(); } // [SCOPE START fix167] (their image quality goes first)
+
+private:
     const ModToggle::Ptr m_scope_tweaks{ ModToggle::create(generate_name("ScopeTweaks"), false) };
     const ModToggle::Ptr m_scope_interlaced_rendering{ ModToggle::create(generate_name("ScopeInterlacedRendering"), false) };
     const ModSlider::Ptr m_scope_image_quality{ ModSlider::create(generate_name("ScopeImageQuality"), 0.01f, 2.0f, 1.0f) };

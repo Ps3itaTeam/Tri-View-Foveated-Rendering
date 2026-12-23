@@ -176,6 +176,7 @@ void SuperTAACapture::start(int frames, uint32_t part) {
     m_frames = std::clamp(frames, 1, (int)MAX_FRAMES);
     m_part = std::clamp(part, 64u, 512u) & ~1u;
     m_warm = WARM_FRAMES;
+    m_centre[0] = m_centre[1] = 0.5f;
     m_next = -1;
     m_done = 0;
     m_write = false;
@@ -311,8 +312,8 @@ void SuperTAACapture::record(ID3D12Device* device, ID3D12GraphicsCommandList* cm
         m_scale = (std::max)(hw / ow, 1u);
         m_in_w = (std::min)(m_part, rw) & ~1u;
         m_in_h = (std::min)(m_part, rh) & ~1u;
-        m_in_x = ((rw - m_in_w) / 2) & ~1u;
-        m_in_y = ((rh - m_in_h) / 2) & ~1u;
+        m_in_x = (uint32_t)std::clamp((double)m_centre[0] * rw - 0.5 * m_in_w, 0.0, (double)(rw - m_in_w)) & ~1u;
+        m_in_y = (uint32_t)std::clamp((double)m_centre[1] * rh - 0.5 * m_in_h, 0.0, (double)(rh - m_in_h)) & ~1u;
         // the fovea image's pixels that part covers (the fovea image is the whole view at the fovea's size)
         const double fx = (double)ow / (double)rw;
         const double fy = (double)oh / (double)rh;

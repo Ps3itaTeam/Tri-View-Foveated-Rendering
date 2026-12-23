@@ -180,6 +180,7 @@ constexpr PassVariant PASS_VARIANTS[] = {
     // vectors again (66): what the interface's own motion costs on the GPU, and by hand ("GPU comparison") how the
     // interface looked before. Only interface pixels and their rims can differ.
     {"today's chain: interface along the scene's motion vectors (as fix124)", false},
+    {"fovea: the classic supersampling TAA (fix170)", false}, // 67 [CRISP fix171]
 };
 constexpr int PASS_VARIANT_COUNT = (int)(sizeof(PASS_VARIANTS) / sizeof(PASS_VARIANTS[0]));
 // [GPU TEST 01.11.2026, end of the GPU work] the current build against the eye pass before the ALU reductions of 31.10
@@ -281,14 +282,16 @@ constexpr int PTEST_REF = 32;
 // [UI MOTION fix125 22.11.2026] The interface's own motion in the two temporal passes: against the same passes along the
 // scene's motion vectors (66). To run with the HUD in the picture: the fovea's pass reads two more images per pixel then.
 // (Order of fix122 - fix124: 32, 65, 32.)
-constexpr int PTEST_ORDER[] = {32, 66, 32, 66, 32};
+// [CRISP fix171 22.12.2026] The fovea's anti-aliasing: the new kind (32) against the classic one (67). Standing still, in front of
+// anything. (Order of fix125 - fix170: 32, 66, 32, 66, 32.)
+constexpr int PTEST_ORDER[] = {32, 67, 32, 67, 32};
 
 // [BUILD LABEL fix104 20.11.2026] Which build runs: in foveation_debug.log (module loaded, every snapshot), in REFramework's
 // log and under the menu's heading. The user's test of 20.11.2026 13:53 was fix101 once more: the compile of fix103 had
 // failed without being noticed (the package "over fix102" on a tree still at fix101: GpuGuard.hpp of fix102 missing) and
 // the DLL of the build before stayed in the game's folder. The name is changed with every delivered build; the time is this
 // file's compile time.
-constexpr const char* QV_BUILD = "fix158";
+constexpr const char* QV_BUILD = "fix178";
 
 #if !REVR_RELEASE // [RELEASE SWITCH fix141] debug build only
 std::string qv_build_text() {
@@ -789,6 +792,7 @@ void FoveatedRendering::on_config_load(const utility::Config& cfg) {
         pin(m_head_view_logic);
         pin(m_mono_periphery);
         pin(m_debug_dred);
+        pin(m_scope_show_lens);
         m_log_periodic->value() = false;
         m_diag_off->value() = true;
     }
@@ -899,6 +903,9 @@ quadview::Settings FoveatedRendering::current_settings() const {
     s.super_taa.luma_weight = m_staa_luma->value();
     s.super_taa.lighter = m_staa_lighter->value();
     s.super_taa.lanczos = m_staa_lanczos->value();
+    s.super_taa.crisp = m_staa_kind->value() == 0; // [CRISP fix171]
+    s.super_taa.crisp_stability = m_staa_new_stability->value();
+    s.super_taa.crisp_sharpen = m_staa_new_sharpen->value();
     s.super_taa.debug_view = m_staa_debug_view;
     s.super_taa.split = m_staa_split;
     s.super_taa.compare = m_staa_split;
@@ -1014,6 +1021,10 @@ quadview::Settings FoveatedRendering::current_settings() const {
         s.periphery_aa = 0;
     }
 
+    if (in_test) {
+        s.super_taa.crisp = true; // [CRISP fix171] (the new kind against the classic one, 67, whatever the menu has)
+    }
+
 
     // [ENGINE VIEWS 30.10.2026] the view cost test: the phase's render size and number of views from the sizes taken at
     // its start (the menu cannot change them during the test); the fovea with the mod's TAA (in the mod's own passes,
@@ -1099,6 +1110,7 @@ quadview::Settings FoveatedRendering::current_settings() const {
     case 64: s.test_marked_text = 5; break; // [DIRECT fix120]
     case 65: s.test_marked_over = false; break; // [OVER fix121; fix122: the build's way, this is the way before]
     case 66: s.test_no_ui_motion = true; break; // [UI MOTION fix125]
+    case 67: s.super_taa.crisp = false; break; // [CRISP fix171]
     default: break;
     }
 
@@ -1130,6 +1142,27 @@ bool FoveatedRendering::draw_super_taa_settings() {
         ImGui::PopStyleColor();
     }
 
+    // [CRISP fix171 22.12.2026] the new kind has two sliders; the classic one keeps its own list, untouched
+    const bool classic = m_staa_kind->value() != 0;
+
+    if (!classic) {
+        changed |= m_staa_new_stability->draw("Steadiness (higher = calmer, slower to react)");
+        QV_TIP("How calm the image is. Higher: less shimmer, but changes take a moment longer to show and leaves\n"
+               "in the wind get softer.\n"
+               "Recommended: 1.95.");
+        changed |= m_staa_new_sharpen->draw("Sharpness (0 = softest)");
+        QV_TIP("How crisp edges and small details look. Higher: crisper, but thin things (wires, grass) can shimmer more.\n"
+               "Recommended: 0.35.");
+
+        if (ImGui::Button("Recommended values##staanew")) {
+            const quadview::SuperTaaSettings d{};
+            m_staa_new_stability->value() = d.crisp_stability;
+            m_staa_new_sharpen->value() = d.crisp_sharpen;
+            changed = true;
+        }
+
+        QV_TIP("Puts these two settings back to the recommended values.");
+    } else {
     changed |= m_staa_stability->draw("Steadiness (higher = calmer, slower to react)");
     QV_TIP("How calm the image is. Higher: less shimmer, but changes take a moment longer to show.");
     changed |= m_staa_hist_sharp->draw("Sharpness (0 = softer)");
@@ -1191,6 +1224,7 @@ bool FoveatedRendering::draw_super_taa_settings() {
         QV_TIP("Puts every setting of this list back to the recommended value.");
         ImGui::TreePop();
     }
+    } // (the classic kind's list)
 
 #if !REVR_RELEASE // [RELEASE SWITCH fix139]
     if (ImGui::TreeNode("Supersampling TAA: debug tools")) {
@@ -1365,6 +1399,22 @@ void FoveatedRendering::update_frame() {
     const bool hmd = vr->is_hmd_active();
 
     m_zoomed = std::fabs(vr->get_projection_zoom() - 1.0f) > 1e-3f || vr->get_projection_fov() > 0.0f;
+
+    // [SCOPE LENS fix160] what TemporalUpscaler::scope_lens does with the lens of a scope
+#ifdef RE4
+    qv.scope_lens.store(m_scope_no_trails->value(), std::memory_order_relaxed);
+    qv.scope_lens_show.store(m_scope_show_lens->value(), std::memory_order_relaxed);
+    qv.scope_picture.store(m_scope_picture->value(), std::memory_order_relaxed); // [SCOPE PICTURE fix165]
+    qv.scope_sharp.store(m_scope_sharp->value(), std::memory_order_relaxed);
+    {
+        qv.scope_near.store(m_scope_near->value(), std::memory_order_relaxed); // [SCOPE NEAR fix170]
+        qv.scope_eye_view.store(m_scope_eye_view->value(), std::memory_order_relaxed); // [SCOPE EYE fix172]
+        qv.scope_eye_distance.store(m_scope_eye_distance->value() * 0.01f, std::memory_order_relaxed);
+        qv.scope_pool.store(m_scope_pool->value(), std::memory_order_relaxed); // [SCOPE POOL fix169]
+        const float q = m_scope_quality->value(); // [SCOPE START fix167]
+        qv.scope_camera_quality.store(q < 0.05f ? 0.0f : (std::max)(q, 0.25f), std::memory_order_relaxed);
+    }
+#endif
 
     // [STEREO FOVEA 27.10.2026] Single Frame Multipass only: both eyes every frame, no frame warp
     const bool technique_ok = vr->is_using_multipass();
@@ -1731,13 +1781,14 @@ void FoveatedRendering::update_frame() {
     {
         const uint64_t passes = qv.super_dispatches.load(std::memory_order_relaxed);
         const uint64_t fallbacks = qv.super_fallbacks.load(std::memory_order_relaxed);
-        const int state = m_fovea_aa->value() != 2 ? 0 : (fallbacks != m_staa_logged_fallbacks ? 2 : (passes != m_staa_logged_dispatches ? 1 : m_staa_logged_state));
+        const int state = m_fovea_aa->value() != 2 ? 0 : (fallbacks != m_staa_logged_fallbacks ? 2 : (passes != m_staa_logged_dispatches ? (TemporalUpscaler::get()->super_taa_new() ? 3 : 1) : m_staa_logged_state));
         m_staa_logged_dispatches = passes;
         m_staa_logged_fallbacks = fallbacks;
 
         if (state != m_staa_logged_state && state >= 0) {
             m_staa_logged_state = state;
-            REVR_LOG(debug_log(std::format("[SUPER TAA] {}", state == 1   ? "the supersampling TAA anti-aliases the fovea"
+            REVR_LOG(debug_log(std::format("[SUPER TAA] {}", state == 1   ? "the supersampling TAA anti-aliases the fovea (the classic kind)"
+                                                    : state == 3 ? "the supersampling TAA anti-aliases the fovea (the new kind, fix171)"
                                                     : state == 2 ? "chosen, but the mod's TAA runs instead: a pass failed (see the framework log)"
                                                                  : "not the fovea's anti-aliasing")));
         }
@@ -2367,6 +2418,15 @@ void FoveatedRendering::gpu_guard_watch(Clock::time_point now, bool active) {
     // a dump, a video or a capture holds frames on purpose (and for a while after it, and after a test): nothing is decided
     // from those frames and nothing switches, so a dump shows what was on the screen when it was asked for
     if (quadview::State::get().dump_running() || now < m_cw_quiet_until) {
+        take_baseline();
+        return;
+    }
+
+    // [SCOPE START fix167 22.12.2026] A scope switched on: the engine makes its camera's images, which holds a frame once. That is
+    // no lack of GPU time, and lighter choices do not help against it: counted from 0.7 s after it on.
+    if (const int64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count() -
+                           quadview::State::get().scope_on_ms.load(std::memory_order_relaxed);
+        ms >= 0 && ms < 700) {
         take_baseline();
         return;
     }
@@ -3094,10 +3154,11 @@ std::string FoveatedRendering::build_snapshot(const char* title) {
         o += std::format("  supersampling TAA: chosen={} failed={} passes so far={} frames on the mod's TAA instead={} | history x{} stability={:.2f} "
                          "history_sharpness={:.2f} sharpen={:.2f} follow_changes={} threshold={:.2f} memory_there={:.2f} steady_detail={} range={:.2f} "
                          "spark={:.2f} memory={:.2f} jumps={} filter_scale={:.2f} clip={:.2f} motion_reduce={:.2f} depth_reject={:.2f} luma_weight={} lighter={} "
-                         "lanczos={} | debug_view={} split={}\n",
+                         "lanczos={} | debug_view={} split={} | kind={} (new: stability={:.2f} sharpness={:.2f})\n",
             st.fovea_super, up->super_taa_failed(), qv.super_dispatches.load(), qv.super_fallbacks.load(), sx.scale, sx.stability, sx.history_sharpness,
             sx.sharpen, sx.follow, sx.follow_threshold, sx.follow_memory, sx.protect, sx.protect_range, sx.protect_spark, sx.protect_memory, sx.arrive,
-            sx.filter_scale, sx.clip_gamma, sx.motion_reduce, sx.depth_reject, sx.luma_weight, sx.lighter, sx.lanczos, sx.debug_view, sx.split);
+            sx.filter_scale, sx.clip_gamma, sx.motion_reduce, sx.depth_reject, sx.luma_weight, sx.lighter, sx.lanczos, sx.debug_view, sx.split,
+            sx.crisp ? "new" : "classic", sx.crisp_stability, sx.crisp_sharpen);
     }
     // [GPU GUARD fix91 19.11.2026] (the scale and the periphery's anti-aliasing above are what runs now, with the guard's part)
     o += std::format("  GPU guard: option={} the lighter supersampling TAA because of it={} (step {} of {}, the first is the periphery's: {}; {} steps taken) | menu: fovea history {}x, periphery {}\n",
@@ -8405,6 +8466,12 @@ void FoveatedRendering::draw_settings() {
         QV_TIP("Smooths jagged edges and shimmer in the sharp area.\n"
                "2x: sharper and steadier, uses more GPU power.\n"
                "1x: lighter, a little softer when you move.");
+        // [CRISP fix171 22.12.2026] the kind: both are always ready, the switch is immediate
+        changed |= m_staa_kind->draw("Sharp area anti-aliasing type");
+        QV_TIP("Two ways to smooth the sharp area. Switch while you play and keep the one you like.\n"
+               "New: a crisper picture, and leaves, branches and grass moving in the wind no longer smear.\n"
+               "Lights and reflections keep their full brightness.\n"
+               "Classic: exactly the picture of the versions before. Softer, but thin lines are a little calmer.");
         static const char* periphery_names[] = {"Light",
             "Sharp (2x)",
             "Lightest (softer)"};
@@ -8608,6 +8675,54 @@ void FoveatedRendering::draw_settings() {
     g_framework->push_menu_toggle_style();
     changed |= m_center_when_zoomed->draw("Sharp area in the middle when aiming with a scope");
     QV_TIP("While you look through a scope the sharp area stays in the middle.");
+#ifdef RE4
+    changed |= m_scope_no_trails->draw("No trails inside the rifle scope");
+    QV_TIP("The picture inside a scope's lens is shown without the anti-aliasing's memory of past frames:\n"
+           "no trails when you move the rifle. Everything around the lens stays the same.");
+    changed |= m_scope_picture->draw("Clean and sharp picture inside the rifle scope");
+    QV_TIP("Removes the grain in the picture inside a scope's lens and keeps the fine details.\n"
+           "Works while \"No trails inside the rifle scope\" is on.");
+    g_framework->pop_menu_toggle_style();
+    changed |= m_scope_sharp->draw("Rifle scope sharpness (0 = off)");
+    QV_TIP("How crisp the picture inside a scope's lens is. Works with the option above.");
+    changed |= m_scope_quality->draw("Rifle scope resolution (0 = as the game)");
+    QV_TIP("How finely the game draws the picture inside a rifle scope. Lower = less work for the graphics card and a\n"
+           "smoother start when you look through the scope. The lens is small: above 1 you hardly see a difference.\n"
+           "\"Enable Scope Tweaks\" under Graphics goes before this.");
+    g_framework->push_menu_toggle_style();
+    changed |= m_scope_near->draw("No light and shadow beside a rifle scope held close");
+    QV_TIP("A scope very near to the eye stood a little beside its place in the area around where you look, and left\n"
+           "a glow on its rim and a shadow next to it. With this it stands where it is. Only while you use a scope.");
+    changed |= m_scope_eye_view->draw("No gaps beside a rifle scope at your eye");
+    QV_TIP("With a scope right at your eye, the picture beside it had a wide strip made up from what is next to it.\n"
+           "With this the eye you aim with sees the real scene there. The other eye gets more of these strips: made for\n"
+           "aiming with one eye shut. Works while \"No trails inside the rifle scope\" is on.");
+    g_framework->pop_menu_toggle_style();
+    changed |= m_scope_eye_distance->draw("How close the scope has to be (cm)");
+    QV_TIP("The option above starts only when the lens is nearer to your eye than this, and stops 3 cm further away.\n"
+           "Held further away, nothing changes. Recommended: 12.");
+    g_framework->push_menu_toggle_style();
+    changed |= m_scope_pool->draw("No stutter when you look through a rifle scope");
+    QV_TIP("Each time you look through a scope the game asks for new video memory and stops for a moment.\n"
+           "With this the memory is kept and used again. It takes some video memory, but no speed.");
+    g_framework->pop_menu_toggle_style();
+    g_framework->push_menu_toggle_style();
+#if !REVR_RELEASE // [SCOPE CAPTURE fix164] tests, only in the debug build
+    changed |= m_scope_show_lens->draw("Test: color what is found as the scope's lens");
+    QV_TIP("Green dots on what the mod takes for the lens (orange for a moment with a new scope). Only to check it: keep it off.");
+    g_framework->pop_menu_toggle_style();
+
+    if (quadview::State::get().scope_capture_armed.load()) {
+        ImGui::TextWrapped("Scope recording: waiting. Close the menu and look through the scope.");
+    } else if (quadview::State::get().super_capture_running.load()) {
+        ImGui::TextUnformatted("Scope recording: writing...");
+    } else if (ImGui::Button("Record the rifle scope (starts by itself when you look through it)")) {
+        quadview::State::get().scope_capture_armed.store(true);
+    }
+
+    g_framework->push_menu_toggle_style();
+#endif
+#endif
     changed |= m_desktop_mirror->draw("Show the left eye in the desktop window");
     QV_TIP("Shows the headset image on the PC screen. Off saves a little GPU power.");
     changed |= m_small_window->draw("Small game window (faster)");

@@ -156,7 +156,7 @@ The mod comes already configured. Depending on your headset and PC, try these op
 | Option | Default | What to do |
 |---|---|---|
 | **Sharp area position** | Fixed | Choose **Follows your eyes (eye tracking)** if your headset has eye tracking (see [Eye tracking](#eye-tracking)). |
-| **Sharp area size** | 0.25 | How much of the view is sharp (0.20–0.60). **Lower = faster**, but the image gets softer sooner away from the middle. With eye tracking you can usually go smaller than in Fixed mode. |
+| **Sharp area size** | 0.28 | How much of the view is sharp (0.20–0.60). **Lower = faster**, but the image gets softer sooner away from the middle. With eye tracking you can usually go smaller than in Fixed mode. |
 | **Sharp area upscaling** | 1.0 | 1.0 draws the sharp area at full resolution (best image). **Higher = faster but softer**, up to 1.6. |
 | **Sharp area anti-aliasing** | 2x | **1x** is lighter, and a little softer when you move. |
 | **Outside area anti-aliasing** | Sharp (2x) | **Light** is a good balance. **Lightest** is the cheapest and softest. |

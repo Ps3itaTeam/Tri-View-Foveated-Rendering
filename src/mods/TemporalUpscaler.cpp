@@ -14,6 +14,7 @@
 #include <utility/Scan.hpp>
 #include <utility/ScopeGuard.hpp>
 
+#include <reframework/API.hpp> // [SCOPE CAPTURE fix164] InvokeRet
 #include <sdk/Renderer.hpp>
 #include <sdk/SceneManager.hpp>
 #include <sdk/SystemArray.hpp>
@@ -50,6 +51,12 @@
 
 #include "VR.hpp"
 #include "FoveatedRendering.hpp"   // [FOVEATED RENDERING] draw_settings
+#ifdef RE4
+#include "Graphics.hpp"            // [SCOPE START fix167]
+#include "vr/d3d12/ResourcePool.hpp" // [SCOPE POOL fix169]
+#include "vr/d3d12/DeviceMeter.hpp" // [fix168] debug build only
+#include "vr/games/RE4VR.hpp"
+#endif
 #include "../../build64_all/_deps/directxtk12-src/Src/d3dx12.h"
 #include <cstdarg>
 
@@ -1337,6 +1344,10 @@ void TemporalUpscaler::on_scene_layer_update(sdk::renderer::layer::Scene* layer,
 
     auto& vr = VR::get();
 
+#ifdef RE4
+    note_scope_layer(layer); // [SCOPE LENS fix160]
+#endif
+
     // Other layers appear when using scopes or mirrors are displayed
     if (!layer->is_fully_rendered() || !layer->has_main_camera()) {
         return;
@@ -1768,7 +1779,14 @@ bool TemporalUpscaler::on_pre_output_layer_update(sdk::renderer::layer::Output* 
 }
 
 void TemporalUpscaler::on_pre_application_entry(void* entry, const char* name, size_t hash) {
+#if defined(RE4) && !REVR_RELEASE
+    scope_phase(name, true);
+#endif
+
     if (hash == "BeginRendering"_fnv) {
+#ifdef RE4
+        d3d12::ResourcePool::get().begin(); // [SCOPE POOL fix169]
+#endif
         finish_release_resources();
         apply_post_processing();   // [POST_PROCESSING 28.09.2026] vor dem ready()-Ausstieg, gilt auch ohne Upscaler
     }
@@ -1966,6 +1984,8 @@ void TemporalUpscaler::on_pre_application_entry(void* entry, const char* name, s
             return;
         }
 
+        scope_camera_ahead(); // [SCOPE START fix167]
+
         static auto via_camera = sdk::find_type_definition("via.Camera");
         static auto get_near_clip_plane_method = via_camera->get_method("get_NearClipPlane");
         static auto get_far_clip_plane_method = via_camera->get_method("get_FarClipPlane");
@@ -2034,9 +2054,21 @@ void TemporalUpscaler::on_pre_application_entry(void* entry, const char* name, s
 }
 
 void TemporalUpscaler::on_application_entry(void* entry, const char* name, size_t hash) {
+#ifdef RE4
+    // [SCOPE POOL fix169] the images the engine has just made in kept memory: set up before its first use of them
+    if (hash == "BeginRendering"_fnv) {
+        d3d12::ResourcePool::get().end();
+    }
+#endif
+
+#if defined(RE4) && !REVR_RELEASE
+    scope_phase(name, false);
+#endif
+
     if (!ready()) {
         return;
     }
+
 
     if (hash == "EndRendering"_fnv) {
         fix_output_layer();
@@ -2438,6 +2470,12 @@ bool TemporalUpscaler::init_quadview_features(uint32_t out_w, uint32_t out_h, ui
     m_super_taa_failed = false;
     // [UI MOTION fix125] its analyze pass with the interface's own motion made with the others when the option is on
     m_super_taa.set_ui_motion(settings.ui_motion);
+    m_super_taa.set_crisp(true); // [CRISP fix171] the new kind's passes with the others (the menu switches while playing)
+#ifdef RE4
+    // [SCOPE START fix167] what a scope needs, made beside the set-up
+    m_super_taa.set_scope(2);
+    m_super_taa_wide.set_scope(1);
+#endif
 
     if (m_is_d3d12 && settings.fovea_mode == quadview::FoveaMode::TAA && settings.fovea_super &&
         !m_super_taa.prepare(g_framework->get_d3d12_hook()->get_device(), layout.render_w, layout.render_h, layout.inset_w, layout.inset_h,
@@ -3212,6 +3250,9 @@ bool TemporalUpscaler::evaluate_quadview(d3d12::CommandContext& copier, ID3D12Re
         }
     }
 
+#if !REVR_RELEASE
+    scope_capture_tick(); // [SCOPE CAPTURE fix164]
+#endif
     m_sc.tick();
 
     // [ENGINE PROBE 16.11.2026] see m_probe
@@ -3331,6 +3372,15 @@ void TemporalUpscaler::super_capture_write() {
 
     const auto base = root / std::format("supertaa_capture{:02}", number);
     const std::string summary = m_sc.write(base);
+
+    if (m_scope_cap) { // [SCOPE CAPTURE fix164]
+        std::scoped_lock _{m_scope_cap_mtx};
+        std::ofstream f(base / "scope_report.txt");
+        f << m_scope_report;
+        m_scope_cap = false;
+        m_scope_targets.clear();
+    }
+
     qv.super_capture_running = false;
     REVR_LOG(spdlog::info("[TemporalUpscaler] supersampling TAA capture written to {}", base.string()));
     qv.push_note(std::format("[SUPER TAA CAPTURE] {} frames written to {}\n{}", frames, base.string(), summary),
@@ -3844,6 +3894,8 @@ ID3D12Resource* TemporalUpscaler::periphery_super_taa(ID3D12Device* device, ID3D
                                        std::isfinite(sp.depth_k[3]) && (std::abs(sp.depth_k[2]) + std::abs(sp.depth_k[3])) > 1e-9f;
                 }
 
+                scope_lens(0, m_scope_eval_frame, sp); // [SCOPE LENS fix160]
+
                 if (m_super_taa_wide.dispatch(device, cmd, color, motion, depth, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, target.Get(), sp)) {
                     m_qv_wide_staa_frame = m_qv_frame;
                     m_qv_wide_staa_ss = ss;
@@ -3896,6 +3948,960 @@ bool TemporalUpscaler::ui_view_matrices(size_t view, int64_t frame, UiViewMatric
 
     out = k;
     return true;
+}
+
+#if !REVR_RELEASE
+// [SCOPE CAPTURE fix164 22.12.2026] at the scope camera's layer update, while a recording is asked for or runs: what the
+// layer draws into, its matrices, and (once) every value of the camera's components.
+void TemporalUpscaler::scope_capture_layer(sdk::renderer::layer::Scene* layer, ::RECamera* camera, ::REGameObject* object) {
+    if (!m_scope_cap && !quadview::State::get().scope_capture_armed.load(std::memory_order_relaxed)) {
+        return;
+    }
+
+    std::vector<ScopeTarget> targets{};
+    std::string text{};
+    const auto add = [&](const std::string& name, ID3D12Resource* res) {
+        if (res == nullptr) {
+            text += std::format("target {}: none\n", name);
+            return;
+        }
+
+        const auto d = res->GetDesc();
+        text += std::format("target {}: {} x {} format {} mips {} flags {:x}\n", name, (uint64_t)d.Width, d.Height, (int)d.Format, d.MipLevels, (uint32_t)d.Flags);
+        targets.push_back({name, res});
+    };
+
+    static auto potype = sdk::find_type_definition("via.render.layer.PrepareOutput")->get_type();
+    auto po = (sdk::renderer::layer::PrepareOutput**)layer->find_layer(potype);
+    auto* output = po != nullptr && *po != nullptr ? (*po)->get_output_state() : nullptr;
+    add("output", output != nullptr ? output->get_native_resource_d3d12() : nullptr);
+    add("PostMainTarget", layer->get_post_main_target_d3d12());
+    add("HDRTarget", layer->get_hdr_target_d3d12());
+    add("VelocityTarget", layer->get_motion_vectors_d3d12());
+    add("depth", layer->get_depth_stencil_d3d12());
+
+    std::string matrices{};
+
+    if (const auto info = layer->get_scene_info(); info != nullptr) {
+        const auto put = [&](const char* name, const Matrix4x4f& m) {
+            matrices += std::format(" {}", name);
+
+            for (int c = 0; c < 4; ++c) {
+                for (int r = 0; r < 4; ++r) {
+                    matrices += std::format(" {:.9g}", m[c][r]);
+                }
+            }
+        };
+        put("scope_view", info->view_matrix);
+        put("scope_proj", info->projection_matrix);
+        put("scope_old_view_proj", info->old_view_projection_matrix);
+    }
+
+    bool report = false;
+    {
+        std::scoped_lock _{m_scope_cap_mtx};
+        const auto key = (int64_t)(uint32_t)VR::get()->get_update_frame_count();
+        m_scope_targets = std::move(targets);
+        m_scope_matrices[(size_t)key % 8] = std::move(matrices);
+        m_scope_matrices_frame[(size_t)key % 8] = key;
+        report = m_scope_report.empty();
+    }
+
+    if (!report) {
+        return;
+    }
+
+    for (const auto* type : {"via.render.layer.Scene"}) {
+        if (const auto t = sdk::find_type_definition(type); t != nullptr) {
+            text += std::format("layers below: {}\n", layer->find_layers(potype).size());
+        }
+    }
+
+    for (::REComponent* c = object->transform; c != nullptr; c = c->childComponent) {
+        const auto t = utility::re_managed_object::get_type_definition(c);
+
+        if (t == nullptr) {
+            continue;
+        }
+
+        text += std::format("component {}\n", t->get_full_name());
+
+        if (!t->get_full_name().starts_with("via.render.") && t->get_full_name() != "via.Camera") {
+            continue;
+        }
+
+        for (auto& method : t->get_methods()) {
+            const std::string name{method.get_name()};
+            const auto rt = method.get_return_type();
+
+            // (get_X() and the getX() of the enums, nothing else: no other call has to be free of effects)
+            if (method.get_num_params() != 0 || rt == nullptr || !name.starts_with("get") || name == "getHashCode" ||
+                (!name.starts_with("get_") && !rt->is_enum())) {
+                continue;
+            }
+
+            std::array<void*, 0> none{};
+            const auto v = method.invoke(c, none);
+
+            if (v.exception_thrown) {
+                continue;
+            }
+
+            const auto n = rt->get_full_name();
+            std::string value{};
+
+            if (n == "System.Boolean") {
+                value = v.byte != 0 ? "true" : "false";
+            } else if (n == "System.Single") {
+                value = std::format("{:.6g} / {:.6g}", v.f, v.d);
+            } else if (rt->is_enum() || rt->is_primitive()) {
+                value = std::format("{}", rt->get_valuetype_size() >= 8 ? (int64_t)v.qword : (int64_t)(int32_t)v.dword);
+            } else if (!rt->is_value_type()) {
+                value = v.ptr != nullptr ? "object" : "null";
+            } else {
+                value = std::format("(struct {} bytes)", rt->get_valuetype_size());
+            }
+
+            text += std::format("  {} = {} ({})\n", name, value, n);
+        }
+    }
+
+    std::scoped_lock _{m_scope_cap_mtx};
+    m_scope_report = text;
+}
+
+// once a frame before the passes: an armed recording starts when the lens has been in front of an eye for half a second
+void TemporalUpscaler::scope_capture_tick() {
+    auto& qv = quadview::State::get();
+
+    if (!qv.scope_capture_armed.load(std::memory_order_relaxed)) {
+        m_scope_cap_steady = 0;
+        return;
+    }
+
+    const auto near_middle = [&](int e) { return std::abs(m_scope_ndc[e][0]) < 0.7f && std::abs(m_scope_ndc[e][1]) < 0.7f; };
+    const int64_t seen = m_scope_seen_frame.load(std::memory_order_relaxed);
+    const int64_t now = (int64_t)(uint32_t)VR::get()->get_update_frame_count();
+    const bool there = m_scope_tracker.lens.valid && now - seen < 4 && (near_middle(0) || near_middle(1));
+    m_scope_cap_steady = there ? m_scope_cap_steady + 1 : 0;
+
+    if (m_scope_cap_steady < 45 || m_sc.busy()) {
+        return;
+    }
+
+    qv.scope_capture_armed.store(false);
+    m_scope_cap = true;
+    m_scope_cap_placed = false;
+    m_sc.start(24, 512);
+    qv.super_capture_running = true;
+    REVR_LOG(spdlog::info("[ScopeCapture] recording"));
+}
+
+// a recorded frame: the numbers for chain.txt, and in four of them the scope camera's finished picture
+void TemporalUpscaler::scope_capture_frame(ID3D12Device* device, ID3D12GraphicsCommandList* cmd, int64_t frame, const d3d12::SuperTAA::Params& sp) {
+    std::string text = std::format("scope: engine_frame {} eye {} picture {} share {:.4f} lag {}", frame, m_scope_cap_eye, m_super_taa.last_picture() ? 1 : 0, m_scope_motion.share,
+        m_scope_motion.lag);
+    const auto put = [&](const char* name, const float* v, int n) {
+        text += std::format(" {}", name);
+
+        for (int i = 0; i < n; ++i) {
+            text += std::format(" {:.9g}", v[i]);
+        }
+    };
+    const auto& l = sp.lens;
+    const float known[8]{l.known.valid ? 1.0f : 0.0f, l.known.x, l.known.y, l.known.r, l.known.h, l.known.gx, l.known.gy, l.known.k};
+    put("lens", known, 8);
+    put("axis_pos", l.axis_pos, 3);
+    put("axis_dir", l.axis_dir, 3);
+    put("side", l.side, 3);
+    put("up", l.up, 3);
+    put("ray", l.ray, 4);
+    put("back", &l.back, 1);
+
+    if (UiViewMatrices vm{}; ui_view_matrices((size_t)(1 + m_scope_cap_eye), frame, vm)) {
+        put("eye_view", vm.view, 16);
+        put("eye_proj", vm.proj, 16);
+    }
+
+    std::vector<ScopeTarget> targets{};
+    {
+        std::scoped_lock _{m_scope_cap_mtx};
+
+        if (m_scope_matrices_frame[(size_t)frame % 8] == frame) {
+            text += m_scope_matrices[(size_t)frame % 8];
+        }
+
+        targets = m_scope_targets;
+    }
+
+    m_sc.note(text);
+    const int i = m_sc.frame();
+
+    if (i == 0 || i == 1 || i == 2 || i == 12) {
+        for (const auto& t : targets) {
+            if (t.name == "output" && t.res != nullptr) {
+                const auto d = t.res->GetDesc();
+                m_sc.extra(device, cmd, t.res.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, "scope_output", 0, 0, (uint32_t)d.Width, d.Height);
+            }
+        }
+    }
+}
+#endif
+
+// [SCOPE START fix167 22.12.2026] The image quality of the scope's camera. The capture of fix164 showed 2: 2048 x 2048 pixels for a
+// lens of some 330 in the view, and every time a scope is switched on the engine makes all the images of that size again
+// (the GPU guard's log: 5 .. 8 frames missing in the half second after it). With 0.6 they are a tenth of that, and still finer
+// than the lens in the view; the picture's own anti-aliasing (SuperTAA's PICTURE_SHADER) does the rest. Set ahead, while the
+// scope is still off (scope_camera_ahead), and here should the game have put its own value back.
+void TemporalUpscaler::scope_camera_quality(::REComponent* on_camera) {
+#ifdef RE4
+    const float want = quadview::State::get().scope_camera_quality.load(std::memory_order_relaxed);
+
+    if (on_camera == nullptr || Graphics::get()->is_scope_tweaks()) {
+        return;
+    }
+
+    static const auto t = sdk::find_type_definition("via.render.RenderOutput");
+    static const auto get_m = t != nullptr ? t->get_method("get_ImageQuality") : nullptr;
+    static const auto set_m = t != nullptr ? t->get_method("set_ImageQuality") : nullptr;
+    static const bool is_float = get_m != nullptr && get_m->get_return_type() != nullptr && get_m->get_return_type()->get_full_name() == "System.Single";
+
+    if (!is_float || set_m == nullptr) {
+        return;
+    }
+
+    auto* object = utility::re_component::get_game_object(on_camera);
+    auto* output = object != nullptr && object->transform != nullptr ? utility::re_component::find<::REComponent>(object->transform, "via.render.RenderOutput") : nullptr;
+
+    if (output == nullptr) {
+        return;
+    }
+
+    const auto context = sdk::get_thread_context();
+    const float now = get_m->call<float>(context, output);
+
+    // (a value that is not the one set here is the game's own: kept for "as the game")
+    if (std::isfinite(now) && now > 0.0f && std::abs(now - m_scope_quality_set) > 1e-3f) {
+        if (output != m_scope_output || std::abs(now - m_scope_quality_game) > 1e-3f) {
+            REVR_LOG(spdlog::info("[ScopeStart] the scope camera's image quality is {:.3g}{}", now, want > 0.0f ? std::format(", set to {:.3g}", want) : std::string{}));
+        }
+
+        m_scope_quality_game = now;
+    }
+
+    m_scope_output = output;
+    const float target = want > 0.0f ? want : m_scope_quality_game;
+
+    if (target > 0.0f && std::abs(now - target) > 1e-3f) {
+        set_m->call<void*>(context, output, target);
+        m_scope_quality_set = target;
+    }
+#else
+    (void)on_camera;
+#endif
+}
+
+#if !REVR_RELEASE
+// [fix168] debug: how long each of the main thread's parts of a frame took
+void TemporalUpscaler::scope_phase(const char* name, bool begins) {
+    const auto id = std::this_thread::get_id();
+
+    if (begins) {
+        if (std::strcmp(name, "BeginRendering") == 0) {
+            m_scope_phase_thread = id;
+        }
+
+        if (id == m_scope_phase_thread) {
+            m_scope_phase_name = name;
+            m_scope_phase_from = std::chrono::steady_clock::now();
+        }
+    } else if (id == m_scope_phase_thread && m_scope_phase_name == name && m_scope_phases.size() < 400) {
+        const float ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - m_scope_phase_from).count();
+
+        if (ms > 0.3f) {
+            m_scope_phases.emplace_back(name, ms);
+        }
+    }
+}
+#endif
+
+// [SCOPE NEAR fix170 22.12.2026] a rifle scope is in use (its camera drew within the last frames) and the option is on
+bool TemporalUpscaler::scope_at_the_eye() const {
+#ifdef RE4
+    if (!quadview::State::get().scope_near.load(std::memory_order_relaxed)) {
+        return false;
+    }
+
+    const int64_t seen = m_scope_seen_frame.load(std::memory_order_relaxed);
+    const int64_t close = m_scope_close_frame.load(std::memory_order_relaxed); // [SCOPE HELD fix173] not aiming, but near
+    const int64_t now = (int64_t)(uint32_t)VR::get()->get_update_frame_count();
+    return (seen >= 0 && now - seen <= 4 && seen - now <= 4) || (close >= 0 && now - close <= 4 && close - now <= 4);
+#else
+    return false;
+#endif
+}
+
+// once a frame (main thread): the scope of the weapon in the hand, before it is switched on; and for the debug log how long the
+// frames around that moment took
+void TemporalUpscaler::scope_camera_ahead() {
+#ifdef RE4
+    // [SCOPE POOL fix169] the memory for what the engine makes when a scope is switched on
+    auto& pool = d3d12::ResourcePool::get();
+
+    if (m_is_d3d12 && g_framework->get_d3d12_hook() != nullptr) {
+        pool.start(g_framework->get_d3d12_hook()->get_device(), g_framework->get_d3d12_hook()->get_command_queue(), REFramework::get_persistent_dir("quadview_scope_memory.bin"));
+#if !REVR_RELEASE
+        static bool logged = false; // [fix170]
+
+        if (!logged) {
+            logged = true;
+            REVR_LOG(spdlog::info("[ScopeStart] {} resources of the scope camera known from the last session (0: the first time a scope is used learns them)",
+                pool.known_at_start()));
+        }
+#endif
+    }
+
+    pool.enable(quadview::State::get().scope_pool.load(std::memory_order_relaxed));
+    [[maybe_unused]] const auto pooled = pool.frame();
+#if !REVR_RELEASE
+    {
+        const auto now = std::chrono::steady_clock::now();
+        const float ms = std::chrono::duration<float, std::milli>(now - m_scope_frame_time).count();
+        m_scope_frame_time = now;
+        m_scope_frame_ms[m_scope_frame_at++ % std::size(m_scope_frame_ms)] = ms;
+
+        // [fix168] a frame that was held: what took the time in it
+        d3d12::DeviceMeter::get().hook(g_framework->get_d3d12_hook() != nullptr ? g_framework->get_d3d12_hook()->get_device() : nullptr);
+        const auto made = d3d12::DeviceMeter::get().take();
+
+        if (m_scope_start_log.load() == 24) { // (the frame it was switched on in)
+            m_scope_start_served = pooled.served;
+            m_scope_start_made = pooled.made;
+        }
+
+        if (ms > 20.0f && ms > m_scope_long_ms) {
+            m_scope_long_ms = ms;
+            std::sort(m_scope_phases.begin(), m_scope_phases.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+            m_scope_long = std::format("the longest frame {:.0f} ms:", ms);
+
+            for (size_t i = 0; i < m_scope_phases.size() && i < 6; ++i) {
+                m_scope_long += std::format(" {} {:.1f}", m_scope_phases[i].first, m_scope_phases[i].second);
+            }
+
+            m_scope_long += "; made: " + made;
+            m_scope_long += std::format("; {} in kept memory, {} not, {} of other kinds ({} of {} heaps ready, {:.0f} MB)", pooled.served, pooled.made, pooled.other, pooled.ready, pooled.heaps,
+                (double)pooled.bytes / (1024.0 * 1024.0));
+        } else if (m_scope_start_log.load() == 0) {
+            m_scope_long.clear();
+            m_scope_long_ms = 0.0f;
+        }
+
+        m_scope_phases.clear();
+
+        if (const int left = m_scope_start_log.load(); left > 0 && m_scope_start_log.fetch_sub(1) == 1) {
+            std::string text{};
+            constexpr uint32_t N = (uint32_t)(sizeof(m_scope_frame_ms) / sizeof(m_scope_frame_ms[0]));
+
+            for (uint32_t i = 0; i < N; ++i) {
+                text += std::format(" {:.0f}", m_scope_frame_ms[(m_scope_frame_at + i) % N]);
+            }
+
+            REVR_LOG(spdlog::info("[ScopeStart] switched on; the last {} frames in ms (it came about 24 before the end):{} | its images {} wide, {} | {}", N, text,
+                m_scope_images_w.load(), m_scope_start_images.load() == 1 ? "the same as last time" : "made anew",
+                m_scope_long.empty() ? std::format("no frame over 20 ms; {} in kept memory, {} not", m_scope_start_served, m_scope_start_made) : m_scope_long));
+            m_scope_long.clear();
+            m_scope_long_ms = 0.0f;
+        }
+    }
+#endif
+
+    auto* manager = re4vr::character_manager();
+    auto* player = manager != nullptr ? re4vr::call_safe<::REManagedObject*>(manager, "getPlayerContextRef") : nullptr;
+    auto* head = player != nullptr ? re4vr::call_safe<::REManagedObject*>(player, "get_HeadUpdater") : nullptr;
+    auto* gun = head != nullptr ? re4vr::call_safe<::REManagedObject*>(head, "get_EquipWeapon") : nullptr;
+    auto* scope = gun != nullptr ? re4vr::call_safe<::REManagedObject*>(gun, "get_ScopeController") : nullptr;
+
+    if (scope != nullptr && re4vr::obj_ok(scope)) {
+        if (++m_scope_ahead_tick % 30 == 0) {
+            scope_camera_quality((::REComponent*)scope);
+        }
+
+        scope_held_only(scope, gun); // [SCOPE HELD fix173]
+    }
+#endif
+}
+
+// [SCOPE HELD fix173 23.12.2026] A scope brought to the eye without the aim button is as near as one aimed through, but its camera
+// has no layer, and all that depends on a scope at the eye (fix170, fix172) knew nothing of it: a second scope beside the
+// first one, light and shadow (dump09 of 23.12.2026). The ScopeCamera hangs on the weapon and goes with it: its place comes from its
+// transform then. Checked: while it draws, the transform has to say what the layer says, and it has to stay as far from
+// the weapon as it was then (a transform nobody updates any more would not).
+void TemporalUpscaler::scope_held_only([[maybe_unused]] ::REManagedObject* scope, [[maybe_unused]] ::REManagedObject* gun) {
+#ifdef RE4
+    auto& qv = quadview::State::get();
+
+    if (!m_qv_mono || (!qv.scope_near.load(std::memory_order_relaxed) && !qv.scope_eye_view.load(std::memory_order_relaxed))) {
+        return;
+    }
+
+    auto* object = utility::re_component::get_game_object((::REComponent*)scope);
+    auto* gun_object = utility::re_component::get_game_object((::REComponent*)gun);
+
+    if (object == nullptr || object->transform == nullptr || gun_object == nullptr || gun_object->transform == nullptr || object->name == nullptr ||
+        !utility::re_string::get_view(object->name).starts_with(L"ScopeCamera")) {
+        return;
+    }
+
+    const auto at4 = sdk::get_transform_position(object->transform);
+    const auto gun4 = sdk::get_transform_position(gun_object->transform);
+    const glm::vec3 at{at4.x, at4.y, at4.z};
+    const auto turn = sdk::get_transform_rotation(object->transform);
+    const glm::vec3 side = turn * glm::vec3{1.0f, 0.0f, 0.0f};
+    const glm::vec3 up = turn * glm::vec3{0.0f, 1.0f, 0.0f};
+    const glm::vec3 dir = turn * glm::vec3{0.0f, 0.0f, -1.0f}; // (a camera looks along its -z)
+    const float gun_way = glm::length(at - glm::vec3{gun4.x, gun4.y, gun4.z});
+
+    if (!std::isfinite(at.x + at.y + at.z + side.x + up.x + dir.x + dir.y + dir.z + gun_way)) {
+        return;
+    }
+
+    const int64_t now = (int64_t)(uint32_t)VR::get()->get_update_frame_count();
+    const int64_t seen = m_scope_seen_frame.load(std::memory_order_relaxed);
+
+    if (m_scope_gun_of != object) {
+        m_scope_gun_of = object;
+        m_scope_gun_way = -1.0f;
+        m_scope_transform_off = 0;
+    }
+
+    if (seen >= 0 && std::abs(now - seen) <= 4) {
+        // its camera draws: scope_lens tells how it is held. Here only whether the transform can be relied on later
+        ScopePose pose{};
+        {
+            std::scoped_lock _{m_jitter_frame_mtx};
+            const auto& k = m_scope_pose_by_frame[(size_t)seen % std::size(m_scope_pose_by_frame)];
+
+            if (k.frame == seen) {
+                pose = k;
+            }
+        }
+
+        if (pose.frame >= 0 && pose.object == object) {
+            // (a frame or two apart: the hand moves a little in between)
+            const bool same = glm::length(at - glm::vec3{pose.pos[0], pose.pos[1], pose.pos[2]}) < 0.05f && glm::dot(dir, glm::vec3{pose.dir[0], pose.dir[1], pose.dir[2]}) > 0.97f;
+            m_scope_transform_off = same ? 0 : (std::min)(m_scope_transform_off + 1, 1000);
+
+            if (same) {
+                m_scope_gun_way = gun_way;
+            }
+
+#if !REVR_RELEASE
+            static int told = -1;
+
+            if (const int state = m_scope_transform_off == 0 ? 1 : m_scope_transform_off > 30 ? 0 : told; state != told) {
+                told = state;
+                REVR_LOG(spdlog::info("[ScopeHeld] the scope camera's transform {} its layer (apart {:.1f} mm, {:.3f}); {:.3f} m from the weapon", state == 1 ? "agrees with" : "DISAGREES with",
+                    glm::length(at - glm::vec3{pose.pos[0], pose.pos[1], pose.pos[2]}) * 1000.0f, glm::dot(dir, glm::vec3{pose.dir[0], pose.dir[1], pose.dir[2]}), gun_way));
+            }
+#endif
+        }
+
+        return;
+    }
+
+    if (m_scope_transform_off > 30 || (m_scope_gun_way >= 0.0f && std::abs(gun_way - m_scope_gun_way) > 0.03f)) {
+        return;
+    }
+
+    // the lens in the camera's space: as learned, or (never aimed through yet) about where it was with the scopes seen
+    float lens[3]{0.0f, 0.004f, -0.42f};
+    bool known = false;
+    {
+        std::scoped_lock _{m_scope_place_mtx};
+
+        if (m_scope_place_of == object) {
+            std::copy(std::begin(m_scope_place), std::end(m_scope_place), std::begin(lens));
+            known = true;
+        }
+    }
+
+    bool close = false;
+
+    for (int e = 0; e < 2; ++e) {
+        UiViewMatrices vm{};
+        bool have = false;
+
+        for (int64_t f = now; f > now - 4 && f >= 0 && !have; --f) {
+            have = ui_view_matrices((size_t)(1 + e), f, vm);
+        }
+
+        if (!have) {
+            return;
+        }
+
+        // the eye's place in the world, and from it the lens and the way the scope points
+        double eye[3]{};
+
+        for (int c = 0; c < 3; ++c) {
+            for (int r = 0; r < 3; ++r) {
+                eye[c] -= (double)vm.view[c * 4 + r] * (double)vm.view[12 + r];
+            }
+        }
+
+        const glm::vec3 to{(float)((double)at.x - eye[0]), (float)((double)at.y - eye[1]), (float)((double)at.z - eye[2])};
+        const glm::vec3 middle = to + side * lens[0] + up * lens[1] + dir * lens[2];
+        const float along = glm::dot(middle, dir);
+        const float way = glm::length(middle);
+
+        // (the tube goes on from the lens for some 25 cm: any of it near the eye counts)
+        const glm::vec3 nearest = middle + dir * std::clamp(-along, 0.0f, 0.25f);
+        close = close || glm::length(nearest) < 0.25f;
+
+        if (known) {
+            qv.scope_held(e, along > 0.0f ? way : 0.0f, std::sqrt((std::max)(way * way - along * along, 0.0f)), now);
+        }
+    }
+
+    if (close) {
+        m_scope_close_frame.store(now, std::memory_order_relaxed);
+    }
+
+#if !REVR_RELEASE
+    static bool told_close = false;
+
+    if (close != told_close) {
+        told_close = close;
+        REVR_LOG(spdlog::info("[ScopeHeld] not aiming: the scope is {} (frame {}, its lens {})", close ? "near an eye" : "away again", now, known ? "known" : "not known yet"));
+    }
+#endif
+#endif
+}
+
+// [SCOPE LENS fix160 22.12.2026] the scope camera's own scene layer: its view matrix of this frame, kept under the frame's
+// number like the views' matrices. No layer (no scope in use): nothing kept, and no lens is looked for.
+void TemporalUpscaler::note_scope_layer(sdk::renderer::layer::Scene* layer) {
+    if (layer == nullptr || !layer->is_enabled()) {
+        return;
+    }
+
+    const auto camera = layer->get_camera();
+    const auto object = camera != nullptr ? utility::re_component::get_game_object(camera) : nullptr;
+
+    if (object == nullptr || object->name == nullptr || !utility::re_string::get_view(object->name).starts_with(L"ScopeCamera")) {
+        return;
+    }
+
+#if !REVR_RELEASE
+    scope_capture_layer(layer, camera, object);
+#endif
+    // [SCOPE START fix167] a scope switched on
+    {
+        const auto now = (int64_t)(uint32_t)VR::get()->get_update_frame_count();
+        const auto last = m_scope_seen_frame.exchange(now, std::memory_order_relaxed);
+
+        if (last < 0 || now < last || now - last > 20) {
+#ifdef RE4
+            d3d12::ResourcePool::get().learn_this_frame(); // [SCOPE POOL fix169] (its images were made in this frame)
+#endif
+            quadview::State::get().scope_on_ms.store(
+                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(), std::memory_order_relaxed);
+#if !REVR_RELEASE
+            m_scope_start_images = last >= 0 && m_scope_images == (const void*)layer->get_hdr_target_d3d12() ? 1 : 0;
+            m_scope_start_log.store(24);
+#endif
+        }
+
+#if !REVR_RELEASE
+        if (auto* hdr = layer->get_hdr_target_d3d12(); hdr != nullptr) {
+            m_scope_images = hdr;
+            m_scope_images_w.store((uint32_t)hdr->GetDesc().Width);
+        }
+#endif
+        scope_camera_quality((::REComponent*)camera);
+    }
+
+    if (!quadview::State::get().scope_lens.load(std::memory_order_relaxed)) {
+        return;
+    }
+
+    const auto info = layer->get_scene_info();
+
+    if (info == nullptr) {
+        return;
+    }
+
+    glm::mat4 view{};
+    std::memcpy(&view[0][0], &info->view_matrix[0][0], sizeof(float) * 16);
+    const glm::mat4 world = glm::inverse(view);
+    const glm::vec3 pos{world[3]};
+    const glm::vec3 axis{world[2]};
+    const float len = glm::length(axis);
+
+    if (!std::isfinite(pos.x + pos.y + pos.z + len) || len < 1e-4f) {
+        return;
+    }
+
+    const auto key = (int64_t)(uint32_t)VR::get()->get_update_frame_count();
+    std::scoped_lock _{m_jitter_frame_mtx};
+    auto& k = m_scope_pose_by_frame[(size_t)key % std::size(m_scope_pose_by_frame)];
+    k.frame = key;
+    k.camera = camera;
+    k.object = object; // [SCOPE HELD fix173]
+    const float p11 = info->projection_matrix[1][1];
+    k.tan_half = std::isfinite(p11) && std::abs(p11) > 1e-3f ? 1.0f / std::abs(p11) : 0.0f; // [SCOPE PICTURE fix165]
+    const glm::vec3 side = glm::normalize(glm::vec3{world[0]});
+    const glm::vec3 up = glm::normalize(glm::vec3{world[1]});
+
+    for (int i = 0; i < 3; ++i) {
+        k.pos[i] = pos[i];
+        k.dir[i] = -axis[i] / len; // (a camera looks along its -z)
+        k.side[i] = side[i];
+        k.up[i] = up[i];
+    }
+}
+
+// [SCOPE EYE fix172 23.12.2026] The eyes' places relative to the wide view in this frame. The frusta have them for a wide view
+// between the eyes; what the frame was really drawn with is told by its views' matrices, and they decide should they
+// disagree by more than a millimetre (they are rounded to some hundredths of one, so not used as they are).
+void TemporalUpscaler::wide_view_place(int64_t frame, quadview::Frusta& fr) {
+    if (!fr.valid) {
+        return;
+    }
+
+    auto& qv = quadview::State::get();
+    const float half = (fr.eye_x[1] - fr.eye_x[0]) * 0.5f;
+    const float go = half * qv.wide_side((int64_t)(uint32_t)frame);
+    fr.eye_x[0] -= go;
+    fr.eye_x[1] -= go;
+
+    // (between the eyes nothing is asked: everything as it always was)
+    const bool moved = go != 0.0f || m_wide_place_moved;
+    m_wide_place_moved = go != 0.0f;
+    UiViewMatrices wide{};
+    UiViewMatrices eye{};
+
+    if (!moved || !ui_view_matrices(0, (int64_t)(uint32_t)frame, wide)) {
+        return;
+    }
+
+    bool off = false;
+
+    for (int e = 0; e < 2; ++e) {
+        if (!ui_view_matrices((size_t)(1 + e), (int64_t)(uint32_t)frame, eye)) {
+            return;
+        }
+
+        // the eye's place in the world is -R' t of its view; from there into the wide view's space (x only)
+        double x = (double)wide.view[12];
+
+        for (int c = 0; c < 3; ++c) {
+            double at = 0.0;
+
+            for (int r = 0; r < 3; ++r) {
+                at -= (double)eye.view[c * 4 + r] * (double)eye.view[12 + r];
+            }
+
+            x += (double)wide.view[c * 4] * at;
+        }
+
+        if (std::isfinite(x) && std::abs(x) < 0.2 && std::abs(x - (double)fr.eye_x[e]) > 0.001) {
+            fr.eye_x[e] = (float)x;
+            off = true;
+        }
+    }
+
+    if (off) {
+        ++m_wide_place_off;
+    }
+
+#if !REVR_RELEASE
+    if (const int at = qv.wide_side_eye(); at != m_wide_side_logged) {
+        m_wide_side_logged = at;
+        REVR_LOG(spdlog::info("[ScopeEye] the wide view goes {} (frame {}; frames whose matrices disagreed so far: {})",
+            at < 0 ? "back between the eyes" : at == 0 ? "to the left eye" : "to the right eye", frame, m_wide_place_off));
+    }
+#endif
+}
+
+// [SCOPE LENS fix160 22.12.2026] what a view's supersampling TAA needs to find the lens itself (SuperTAA::Params::Lens): the
+// scope's axis in the view's space, and how a pixel and its distance make a point there.
+void TemporalUpscaler::scope_lens(size_t view, int64_t frame, d3d12::SuperTAA::Params& sp) {
+    auto& qv = quadview::State::get();
+    UiViewMatrices vm{};
+
+    if (!qv.scope_lens.load(std::memory_order_relaxed) || !sp.depth_k_valid || !ui_view_matrices(view, frame, vm)) {
+        return;
+    }
+
+    ScopePose pose{};
+    ScopePose before{};
+
+    {
+        std::scoped_lock _{m_jitter_frame_mtx};
+
+        // (the frame's own; a scope drawn every other frame: the one before)
+        for (int64_t f = frame; f >= 0 && f + 1 >= frame && pose.frame < 0; --f) {
+            const auto& k = m_scope_pose_by_frame[(size_t)f % std::size(m_scope_pose_by_frame)];
+
+            if (k.frame == f) {
+                pose = k;
+            }
+        }
+
+        if (pose.frame > 0) {
+            const auto& k = m_scope_pose_by_frame[(size_t)(pose.frame - 1) % std::size(m_scope_pose_by_frame)];
+            before = k.frame == pose.frame - 1 ? k : pose;
+        }
+    }
+
+    const float p00 = vm.proj[0];
+    const float p11 = vm.proj[5];
+    const float p23 = vm.proj[11]; // clip w = p23 * z
+
+    if (pose.frame < 0 || std::abs(p00) < 1e-6f || std::abs(p11) < 1e-6f || std::abs(p23) < 1e-6f) {
+        return;
+    }
+
+    auto& l = sp.lens;
+
+    for (int r = 0; r < 3; ++r) {
+        // (relative to the view's place first: positions in the world are large)
+        double at = (double)vm.view[12 + r];
+        double to = 0.0;
+        double side = 0.0;
+        double up = 0.0;
+
+        for (int c = 0; c < 3; ++c) {
+            at += (double)vm.view[c * 4 + r] * (double)pose.pos[c];
+            to += (double)vm.view[c * 4 + r] * (double)pose.dir[c];
+            side += (double)vm.view[c * 4 + r] * (double)pose.side[c];
+            up += (double)vm.view[c * 4 + r] * (double)pose.up[c];
+        }
+
+        l.axis_pos[r] = (float)at;
+        l.axis_dir[r] = (float)to;
+        l.side[r] = (float)side;
+        l.up[r] = (float)up;
+    }
+
+    // point = distance * (ndc.x * ray[0] + ray[2], ndc.y * ray[1] + ray[3], back)
+    l.ray[0] = 1.0f / p00;
+    l.ray[1] = 1.0f / p11;
+    l.ray[2] = -vm.proj[8] / (p23 * p00);
+    l.ray[3] = -vm.proj[9] / (p23 * p11);
+    l.back = 1.0f / p23;
+    l.show = qv.scope_lens_show.load(std::memory_order_relaxed);
+    l.aa = qv.scope_lens_aa.load(std::memory_order_relaxed);
+    l.valid = true;
+
+    for (const float v : {l.axis_pos[0], l.axis_pos[1], l.axis_pos[2], l.axis_dir[0], l.axis_dir[1], l.axis_dir[2], l.ray[2], l.ray[3]}) {
+        l.valid = l.valid && std::isfinite(v);
+    }
+
+    if (l.valid) {
+        // the lens is made of this frame alone: rebuilt from the samples where the jitter put them (the nearest one as it
+        // is would tremble with the jitter there)
+        sp.s.nearest_sample = false;
+    }
+
+    // [SCOPE LENS fix161 22.12.2026] The lens itself (ScopeLens.hpp): measured in the fovea views, in turn, every second frame
+    // until it is known and every eighth from then on (another scope on the same rifle is learned by itself).
+    auto& tracker = m_scope_tracker;
+
+    if (pose.camera != m_scope_camera) {
+        m_scope_camera = pose.camera;
+        tracker.reset();
+        m_scope_maps = 0;
+        ++m_scope_lens_id;
+    }
+
+    if (view == 1) {
+        ++m_scope_tick;
+
+        for (int i = 0; i < 2; ++i) {
+            const uint32_t* map = m_super_taa.take_lens_map(frame);
+
+            if (map == nullptr) {
+                break;
+            }
+
+            const bool learned = tracker.add(map);
+            ++m_scope_maps;
+
+            if (learned) {
+                // [SCOPE PICTURE fix165] another lens: its picture starts again, and (another size) what its motion learned
+                ++m_scope_lens_id;
+
+                if (std::abs(tracker.lens.r - m_scope_motion_radius) > 0.03f * tracker.lens.r) {
+                    m_scope_motion.reset();
+                    m_scope_motion_radius = tracker.lens.r;
+                }
+            }
+#if !REVR_RELEASE
+            // (what was learned, and every 64th map without a lens what the view saw there: heights from the axis outwards)
+            if (learned || (!tracker.lens.valid && (m_scope_maps & 63) == 1)) {
+                const auto& t = tracker.lens;
+                std::string heights{};
+
+                for (uint32_t c = d3d12::ScopeLens::N / 2; c < d3d12::ScopeLens::N; ++c) {
+                    const uint32_t v = map[(size_t)(d3d12::ScopeLens::N / 2) * d3d12::ScopeLens::N + c];
+                    heights += v == d3d12::ScopeLens::EMPTY ? std::string{" -"} : std::format(" {:.1f}", (d3d12::ScopeLens::H_MIN + v * d3d12::ScopeLens::H_STEP) * 1000.0f);
+                }
+
+                REVR_LOG(spdlog::info("[ScopeLens] {} (map {}, result {}): middle {:.1f} {:.1f} mm, radius {:.1f} mm, along {:.1f} mm, bulge {:.2f} | heights (mm) to the right of the axis, 1 mm apart:{}",
+                    learned ? "learned" : "not known yet", m_scope_maps, (int)tracker.why, t.x * 1000.0f, t.y * 1000.0f, t.r * 1000.0f, t.h * 1000.0f, t.k, heights));
+            }
+#endif
+        }
+    }
+
+    const uint32_t every = tracker.lens.valid ? 8 : 2;
+
+    if (l.valid && view >= 1 && m_scope_tick % every == 0 && (size_t)(1 + (m_scope_tick / every) % 2) == view) {
+        l.measure_frame = frame;
+    }
+
+    l.known = tracker.lens;
+
+    if (view == 1 && l.known.valid) { // [SCOPE HELD fix173] for when nobody aims through it
+        std::scoped_lock _{m_scope_place_mtx};
+        m_scope_place_of = pose.object;
+        m_scope_place[0] = l.known.x;
+        m_scope_place[1] = l.known.y;
+        m_scope_place[2] = l.known.h;
+    }
+
+    if (view >= 1 && view <= 2) {
+        auto& ndc = m_scope_ndc[view - 1];
+        ndc[0] = ndc[1] = 9.0f;
+
+        if (l.valid && l.known.valid) {
+            float p[3]{};
+
+            for (int r = 0; r < 3; ++r) {
+                p[r] = l.axis_pos[r] + l.side[r] * l.known.x + l.up[r] * l.known.y + l.axis_dir[r] * l.known.h;
+            }
+
+            // [SCOPE EYE fix172] how the scope is held: the lens's middle from the eye, and where the axis passes the eye
+            {
+                const float along = p[0] * l.axis_dir[0] + p[1] * l.axis_dir[1] + p[2] * l.axis_dir[2];
+                const float d2 = p[0] * p[0] + p[1] * p[1] + p[2] * p[2];
+                qv.scope_held((int)view - 1, along > 0.0f ? std::sqrt(d2) : 0.0f, std::sqrt((std::max)(d2 - along * along, 0.0f)), frame);
+            }
+
+            const float dist = p[2] * p23; // clip w
+
+            if (dist > 0.01f) {
+                ndc[0] = (p[0] * p00 + p[2] * vm.proj[8]) / dist;
+                ndc[1] = (p[1] * p11 + p[2] * vm.proj[9]) / dist;
+            }
+        }
+    }
+
+    if (l.known.valid) {
+        // how far the lens went since the last frame: that much more room (a little), should the picture of the rifle and the
+        // camera's place not be of the same moment
+        const auto middle = [&](const ScopePose& p, int c) {
+            return (double)p.pos[c] + (double)p.side[c] * l.known.x + (double)p.up[c] * l.known.y + (double)p.dir[c] * l.known.h;
+        };
+        double way = 0.0;
+
+        for (int c = 0; c < 3; ++c) {
+            const double d = middle(pose, c) - middle(before, c);
+            way += d * d;
+        }
+
+        const float moved = (float)std::sqrt(way);
+        l.margin_r = 0.0008f + (std::min)(moved * 0.25f, 0.0015f);
+        l.margin_h = 0.002f + (std::min)(moved, 0.004f);
+    }
+
+    scope_picture(view, frame, sp);
+}
+
+// [SCOPE PICTURE fix165 22.12.2026] How the picture in the lens moves (ScopeMotion.hpp), for the fovea views: how the scope's
+// camera turned since the frame the view's picture is of; and what the passes measured some frames ago is learned from.
+void TemporalUpscaler::scope_picture(size_t view, int64_t frame, d3d12::SuperTAA::Params& sp) {
+    auto& qv = quadview::State::get();
+    auto& l = sp.lens;
+
+    if (view < 1 || view > 2 || !l.valid || !l.known.valid || !qv.scope_picture.load(std::memory_order_relaxed)) {
+        return;
+    }
+
+    // [fix166] one eye only, the one that looks through the scope: the lens nearest to the middle of its view (the other one
+    // has to be clearly nearer to take over). In the other eye the lens stays with the frame's own samples.
+    const auto off = [&](size_t e) { return std::hypot(m_scope_ndc[e][0], m_scope_ndc[e][1]); };
+
+    if (off(1 - m_scope_eye) < 0.7f * off(m_scope_eye)) {
+        m_scope_eye = 1 - m_scope_eye;
+    }
+
+    if (view - 1 != m_scope_eye) {
+        return;
+    }
+
+    constexpr size_t POSES = sizeof(m_scope_pose_by_frame) / sizeof(m_scope_pose_by_frame[0]);
+    std::array<ScopePose, POSES> poses{};
+    {
+        std::scoped_lock _{m_jitter_frame_mtx};
+        std::copy(std::begin(m_scope_pose_by_frame), std::end(m_scope_pose_by_frame), poses.begin());
+    }
+
+    // (a scope drawn every other frame: the one before)
+    const auto camera_of = [&](int64_t f) {
+        d3d12::ScopeView v{};
+
+        for (int64_t g = f; g >= 0 && g + 1 >= f && v.frame < 0; --g) {
+            const auto& k = poses[(size_t)g % POSES];
+
+            if (k.frame == g) {
+                v.frame = f;
+                v.tan_half = k.tan_half;
+                std::copy(std::begin(k.side), std::end(k.side), v.side);
+                std::copy(std::begin(k.up), std::end(k.up), v.up);
+                std::copy(std::begin(k.dir), std::end(k.dir), v.dir);
+            }
+        }
+
+        return v;
+    };
+
+    d3d12::SuperTAA::Found found{};
+
+    while (m_super_taa.take_found(frame, found)) {
+        const auto& s = m_scope_samples[found.id % std::size(m_scope_samples)];
+
+        if (found.good && s.id == found.id && s.lens == m_scope_lens_id) {
+            m_scope_motion.learn(s.sample, found.metres[0], found.metres[1]);
+        }
+
+#if !REVR_RELEASE
+        if (++m_scope_founds % 512 == 32) {
+            REVR_LOG(spdlog::info("[ScopePicture] shift {:.3f} {:.3f} mm, fit {:.4f} of {:.4f}, {} points, {} | share {:.3f} lag {}", found.metres[0] * 1000.0f,
+                found.metres[1] * 1000.0f, found.least, found.mean, found.points, found.good ? "good" : "not used", m_scope_motion.share, m_scope_motion.lag));
+        }
+#endif
+    }
+
+    auto& p = l.picture;
+    const int64_t before = m_super_taa.picture_frame(m_scope_lens_id);
+    const bool near_enough = before >= 0 && before < frame && frame - before <= 3;
+    const uint32_t id = ++m_scope_sample_id;
+    auto& s = m_scope_samples[id % std::size(m_scope_samples)];
+    s.id = id;
+    s.lens = m_scope_lens_id;
+    const auto step = m_scope_motion.step(camera_of, frame, near_enough ? before : frame, l.known.r, &s.sample);
+    p.on = true;
+    p.carried = near_enough;
+    p.k = step.k;
+    p.k_prev = step.k_prev;
+    std::memcpy(p.m, step.m, sizeof(p.m));
+    p.frames = 8.0f;
+    p.sharp = qv.scope_sharp.load(std::memory_order_relaxed);
+    p.lens = m_scope_lens_id;
+    p.id = id;
+    p.frame = frame;
 }
 
 // [UI MOTION fix125 22.11.2026] The blocks of the interface's own motion for the three views of frame `frame`
@@ -4194,7 +5200,8 @@ bool TemporalUpscaler::evaluate_quadview_mono(d3d12::CommandContext& copier, ID3
         return false;
     }
 
-    const auto fr = qv.frusta();
+    auto fr = qv.frusta();
+    wide_view_place(frame, fr); // [SCOPE EYE fix172]
 
     if (!fr.valid || !m_qv_layout.valid) {
         ++qv.skipped;
@@ -4435,6 +5442,7 @@ bool TemporalUpscaler::evaluate_quadview_mono(d3d12::CommandContext& copier, ID3
         }
     }
 
+    m_scope_eval_frame = (int64_t)(uint32_t)frame; // [SCOPE LENS fix160]
     ID3D12Resource* wide_src = periphery_taa(device, cmd, 0, wide_input, wide_mv, wide_depth, settings, wide_jitter[0], wide_jitter[1]);
 
     if (wide_src == nullptr) {
@@ -4495,6 +5503,15 @@ bool TemporalUpscaler::evaluate_quadview_mono(d3d12::CommandContext& copier, ID3
     // every nearer thing the pixels changed between the near thing's distance and the background's from frame to frame
     // and landed several pixels apart (see d3d12::StableDepth). It now gets the distances steadied over time; if that
     // pass cannot run, the frame's depth as before.
+    // [SCOPE NEAR fix170 22.12.2026] Things nearer than this count as this far away and land beside their place in the eye's
+    // periphery. A rifle scope held at the eye is at 7 - 9 cm (dumps of 22.12.2026): with 12 cm the wide view's scope stood
+    // some 50 pixels beside the fovea's, its rim in the periphery too, and the large-scale light took the lens's brightness
+    // to the rim and the rim's black to the scene beside it. 5 cm while a scope is in use; else as before (the search over
+    // more columns costs a little).
+    const bool scope_near = scope_at_the_eye();
+    // [fix173] 4 cm: the rim of a scope held closer than usual was at 4.6 cm (dump08 of 23.12.2026)
+    const float near_limit = scope_near ? 0.04f : 0.12f;
+    const uint32_t near_shift = scope_near ? 250u : 96u;
     ID3D12Resource* reproject_depth = wide_depth;
     auto reproject_depth_state = ENGINE_STATE;
     bool stable_depth = false;
@@ -4508,7 +5525,7 @@ bool TemporalUpscaler::evaluate_quadview_mono(d3d12::CommandContext& copier, ID3
         sd.depth_b = inv_proj[3][2];
         sd.depth_c = inv_proj[2][3];
         sd.depth_e = inv_proj[3][3];
-        sd.dist_min = 0.12f;
+        sd.dist_min = near_limit;
         sd.reset = m_stable_depth_frame + 1 != m_qv_frame;
 
         if (m_stable_depth.dispatch(device, cmd, wide_depth, ENGINE_STATE, wide_mv, ENGINE_STATE, sd) && m_stable_depth.image() != nullptr) {
@@ -4560,8 +5577,16 @@ bool TemporalUpscaler::evaluate_quadview_mono(d3d12::CommandContext& copier, ID3
         // a surface at distance d: the eye (offset x_e from the wide camera) sees it at tan + x_e / d -> its source
         // column lies at this ray's column + (pixels per tangent) * x_e / d
         e.disparity = px_per_tan_x * fr.eye_x[eye];
-        e.dist_min = 0.12f;
-        e.max_shift = 96;
+        e.dist_min = near_limit;
+        e.max_shift = near_shift;
+
+        if (std::abs(e.disparity) > near_limit * (float)near_shift * 1.05f) {
+            // [SCOPE EYE fix172] the wide view stands at the other eye: this one is twice as far from it. As many columns as
+            // the search can do; what is nearer than they reach counts as that far away
+            e.max_shift = (std::min)(near_shift * 2u, 256u);
+            e.dist_min = (std::max)(near_limit, std::abs(e.disparity) / (float)(e.max_shift - 1u));
+        }
+
         e.depth_a = inv_proj[2][2];
         e.depth_b = inv_proj[3][2];
         e.depth_c = inv_proj[2][3];
@@ -5836,7 +6861,19 @@ bool TemporalUpscaler::evaluate_quadview_eye(d3d12::CommandContext& copier, ID3D
 
         if (settings.fovea_super && !m_super_taa_failed) {
             const auto& st = settings.super_taa;
-            const bool capture = m_sc.recording() && eye == 0;
+#if !REVR_RELEASE
+            // [SCOPE CAPTURE fix164] the eye that looks through the scope, the part on the lens
+            if (m_scope_cap && m_sc.recording() && !m_scope_cap_placed && eye == 0) {
+                const auto off = [&](int e) { return std::hypot(m_scope_ndc[e][0], m_scope_ndc[e][1]); };
+                m_scope_cap_eye = off(1) < off(0) ? 1 : 0;
+                m_sc.set_centre(0.5f + 0.5f * m_scope_ndc[m_scope_cap_eye][0], 0.5f - 0.5f * m_scope_ndc[m_scope_cap_eye][1]);
+                m_scope_cap_placed = true;
+            }
+
+            const bool capture = m_sc.recording() && eye == (m_scope_cap ? m_scope_cap_eye : 0);
+#else
+            const bool capture = false;
+#endif
             ID3D12Resource* cmp = nullptr;
 
             if ((st.compare || st.split || m_sc.wants_compare()) &&
@@ -5866,6 +6903,16 @@ bool TemporalUpscaler::evaluate_quadview_eye(d3d12::CommandContext& copier, ID3D
             sp.s.protect_spark = st.protect_spark;
             sp.s.protect_memory = st.protect_memory;
             sp.s.arrive = st.arrive;
+
+            if (st.crisp) { // [CRISP fix171 22.12.2026] the new kind: its own two values, the recommended ones for the rest
+                const uint32_t scale = sp.s.scale;
+                sp.s = d3d12::SuperTAA::Settings{};
+                sp.s.scale = scale;
+                sp.s.crisp = true;
+                sp.s.stability = st.crisp_stability;
+                sp.s.crisp_sharpen = st.crisp_sharpen;
+            }
+
             sp.eye = slot;
             sp.mv_scale_x = mv_scale_x;
             sp.mv_scale_y = mv_scale_y;
@@ -5875,6 +6922,7 @@ bool TemporalUpscaler::evaluate_quadview_eye(d3d12::CommandContext& copier, ID3D
             sp.reset = m_qv_staa_frame[slot] + 1 != m_qv_frame;
             std::memcpy(sp.depth_k, depth_k, sizeof(sp.depth_k));
             sp.depth_k_valid = depth_k_valid;
+            scope_lens(ev.inset_state, (int64_t)(uint32_t)frame, sp); // [SCOPE LENS fix160]
             sp.debug_view = (uint32_t)(std::max)(st.debug_view, 0);
             sp.split_x = st.split && cmp != nullptr ? m_qv_layout.inset_w / 2 : 0u;
             sp.split_src = sp.split_x != 0 ? cmp : nullptr;
@@ -5898,13 +6946,14 @@ bool TemporalUpscaler::evaluate_quadview_eye(d3d12::CommandContext& copier, ID3D
                         "lighter {} lanczos {} protect {} protect_range {:.9g} protect_spark {:.9g} protect_memory {:.9g} arrive {}\n"
                         "old_taa_settings: feedback {:.9g} clip_gamma {:.9g} filter_radius {:.9g} new_softness {:.9g} motion_reduce {:.9g} depth_reject {:.9g} "
                         "sharpen {:.9g} dilate {} catmull_rom {} luma_weight {} fast_converge {}\n"
-                        "layout: render {} {} fovea {} {} eye_image {} {}\n",
+                        "layout: render {} {} fovea {} {} eye_image {} {}\n"
+                        "new_kind: {} stability {:.9g} sharpen {:.9g}\n",
                         st.scale, st.stability, st.history_sharpness, st.sharpen, st.follow ? 1 : 0, st.follow_threshold, st.follow_memory,
                         st.filter_scale, st.clip_gamma, st.motion_reduce, st.depth_reject, st.luma_weight ? 1 : 0, st.lighter ? 1 : 0, st.lanczos ? 1 : 0,
                         st.protect ? 1 : 0, st.protect_range, st.protect_spark, st.protect_memory, st.arrive ? 1 : 0, ft.feedback, ft.clip_gamma, ft.filter_radius, ft.new_softness,
                         ft.motion_reduce, ft.depth_reject, ft.sharpen, ft.dilate ? 1 : 0,
                         ft.catmull_rom ? 1 : 0, ft.luma_weight ? 1 : 0, ft.fast_converge ? 1 : 0, m_qv_layout.render_w, m_qv_layout.render_h,
-                        m_qv_layout.inset_w, m_qv_layout.inset_h, img_w, img_h);
+                        m_qv_layout.inset_w, m_qv_layout.inset_h, img_w, img_h, m_super_taa.last_crisp() ? 1 : 0, st.crisp_stability, st.crisp_sharpen);
                     m_sc.record(device, cmd, m_super_taa, slot, inset_in.color, inset_in.mv, inset_in.depth, ENGINE_STATE, m_qv_fovea_safe[image_slot].Get(), cmp,
                         sp, settings_text, std::format("engine_frame {} fovea_rectangle {} {} {} {}", frame, rect.x, rect.y, rect.w, rect.h),
                         [&](ID3D12Resource* depth, ID3D12Resource* target, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
@@ -5915,6 +6964,11 @@ bool TemporalUpscaler::evaluate_quadview_eye(d3d12::CommandContext& copier, ID3D
                             r.shift_y = (int32_t)y;
                             return m_fovea_linear.copy_part(device, cmd, depth, ENGINE_STATE, target, r, true);
                         });
+#if !REVR_RELEASE
+                    if (m_scope_cap) {
+                        scope_capture_frame(device, cmd, (int64_t)(uint32_t)frame, sp); // [SCOPE CAPTURE fix164]
+                    }
+#endif
                 }
             } else {
                 REVR_LOG(spdlog::error("[TemporalUpscaler] supersampling TAA failed ({}): the mod's TAA in the fovea until the next set-up", m_super_taa.last_error()));
@@ -6140,6 +7194,15 @@ bool TemporalUpscaler::evaluate_quadview_eye(d3d12::CommandContext& copier, ID3D
         cp.light_limit = settings.light_limit;       // [GLOW 13.11.2026]
         cp.light_add_only = settings.light_add_only;
         cp.light_auto = settings.light_auto;          // [AUTO LIGHT 14.11.2026]
+        cp.light_gaps_out = scope_at_the_eye();       // [SCOPE NEAR fix170]
+
+        // [SCOPE EYE fix173] The wide view stands at the other eye: this one's periphery has the scope beside its place (it is twice
+        // as far off and nearer than the search reaches), and light taken from there would be wrong. It fades out on the way.
+        if (const float away = quadview::State::get().wide_side((int64_t)(uint32_t)frame) * (eye == 0 ? 1.0f : -1.0f); away > 0.0f) {
+            const float limit = cp.light_limit > 0.0f ? cp.light_limit : cp.light_auto ? 4.0f : 0.35f;
+            cp.light_limit = (std::max)(limit * (1.0f - away), 0.005f);
+        }
+
         cp.view_metric = settings.view_metric;
         cp.gain_slot = slot;
         cp.gain_rate = 0.2f;

@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
@@ -602,6 +603,11 @@ struct SuperTaaSettings {
     bool luma_weight{true};        // blend weighted by 1 / (1 + luma)
     bool lighter{false};           // the history pass with fewer reads (nearest sample, range by the green channel)
     bool lanczos{false};           // scale 2: Lanczos 2 over 8 x 8 texels instead of the mean of 2 x 2
+    // [CRISP fix171 22.12.2026] the new kind in the fovea (d3d12::SuperTAA::Settings::crisp): false = the one of fix170, with
+    // everything above as it is. The new one has a stability and a sharpening of its own, and fixed values for the rest.
+    bool crisp{true};
+    float crisp_stability{1.950f};
+    float crisp_sharpen{0.35f};
     // ---- debug (not saved) ----
     int debug_view{0};             // d3d12::SuperTAA::Params::debug_view
     bool compare{false};           // the mod's TAA (d3d12::FoveaTAA) runs beside it: its image for the split and the capture
@@ -1259,6 +1265,53 @@ public:
         return m_have_centre_vp;
     }
 
+    // [SCOPE EYE fix172 23.12.2026] Where the shared wide view stands: 0 between the eyes, -1 at the left eye, +1 at the right one.
+    // Beside a thing right in front of the eye the view from between the eyes misses a wide strip of what that eye sees (a scope
+    // at 8 cm: some 20 degrees), and with the other eye shut nothing makes up for it. From the aiming eye's own place it misses
+    // nothing; the other eye's strips get twice as wide. So only while a lens is held at an eye: nearer than
+    // scope_eye_distance and its axis through the eye; let go 3 cm further away. The way there and back takes 0.3 s.
+    //
+    // scope_held: the lens as seen in an eye's fovea view of a frame (TemporalUpscaler::scope_lens): how far its middle is from the
+    // eye, and how far from the eye its axis passes (metres).
+    void scope_held(int eye, float distance, float axis_off, int64_t frame) {
+        if (eye < 0 || eye > 1) {
+            return;
+        }
+
+        std::scoped_lock _{m_side_mutex};
+        m_held[eye] = ScopeHeld{frame, distance, axis_off};
+    }
+
+    // The place in frame `frame`: decided at the frame's first call, the same for every later one (the wide view's camera, the
+    // head's view for game logic and the reprojection have to agree).
+    float wide_side(int64_t frame) {
+        thread_local int64_t t_frame = -1;
+        thread_local float t_side = 0.0f;
+
+        if (frame == t_frame) {
+            return t_side;
+        }
+
+        std::scoped_lock _{m_side_mutex};
+        auto& k = m_side_by_frame[(size_t)(std::max)(frame, (int64_t)0) % FRAME_KEEP];
+
+        if (k.frame != frame) {
+            if (frame < m_side_frame && m_side_frame - frame < (int64_t)FRAME_KEEP) {
+                return side_eased(); // (a frame before the newest one that nobody asked for: nothing moves)
+            }
+
+            m_side_frame = frame;
+            k = FrameSide{frame, step_side(frame)};
+        }
+
+        t_frame = frame;
+        t_side = k.side;
+        return k.side;
+    }
+
+    // the eye the view goes to or stands at (-1: between the eyes)
+    int wide_side_eye() const { return m_side_eye.load(std::memory_order_relaxed); }
+
     Frusta frusta() const {
         std::scoped_lock _{m_mutex};
         return m_frusta;
@@ -1681,6 +1734,29 @@ public:
     // [SCREEN EFFECTS 15.11.2026] the cameras' lens and video tape effects (via.render.PolynomialLens, via.render.RetroFilm)
     // off while the fovea views are drawn (CameraDuplicator)
     std::atomic<bool> screen_effects_off{true};
+    // [SCOPE LENS fix160] the lens of a scope (RE4: the surface that shows the ScopeCamera's picture) gets no history from
+    // the supersampling TAA: that picture does not move with the lens, so a history fetched along the lens's motion leaves
+    // trails. scope_lens_show: what is taken for the lens is marked (a test, never kept)
+    std::atomic<bool> scope_lens{true};
+    std::atomic<bool> scope_lens_show{false};
+    // [SCOPE PICTURE fix165 22.12.2026] the picture in the lens anti-aliased along its own motion (SuperTAA's PICTURE_SHADER), and
+    // how much it is sharpened (0..1)
+    std::atomic<bool> scope_picture{true};
+    std::atomic<float> scope_sharp{0.6f};
+    // [SCOPE START fix167 22.12.2026] the resolution of the scope's own camera (via.render.RenderOutput ImageQuality: its image is
+    // 1024 pixels wide times this; 0 = as the game has it), and when (steady clock, ms) a scope was last switched on
+    std::atomic<float> scope_camera_quality{0.6f};
+    std::atomic<int64_t> scope_on_ms{-1000000};
+    // [SCOPE POOL fix169 22.12.2026] the memory of the scope camera's images kept (d3d12::ResourcePool)
+    std::atomic<bool> scope_pool{true};
+    // [SCOPE NEAR fix170 22.12.2026] a rifle scope close to the eye: at its own place in the eyes' periphery, no light from it beside it
+    std::atomic<bool> scope_near{true};
+    // [SCOPE EYE fix172 23.12.2026] with a scope held at the eye the shared wide view goes to that eye (see wide_side), and how near
+    // the lens has to be for it (metres)
+    std::atomic<bool> scope_eye_view{true};
+    std::atomic<float> scope_eye_distance{0.12f};
+    std::atomic<bool> scope_capture_armed{false}; // [SCOPE CAPTURE fix164] debug: record the lens as soon as it is looked through
+    std::atomic<float> scope_lens_aa{0.5f}; // [SCOPE AA fix162] the lens's anti-aliasing of the frame alone (0 = off .. 1), where there is no picture of its own
     // [IMAGE QUALITY 15.11.2026] the game camera's via.render.RenderOutput ImageQuality held at the fovea views' value while
     // they are drawn (RE7 video tape: the wide view at 2/3 of the size otherwise; CameraDuplicator)
     std::atomic<bool> image_quality_hold{true};
@@ -1914,6 +1990,76 @@ private:
     bool m_have_centre_vp{false};
     // [FRAME LATCH 04.11.2026] per frame: the fovea rectangle each eye was rendered with, the wide view's matrix
     static constexpr size_t FRAME_KEEP = 8;
+
+    // [SCOPE EYE fix172 23.12.2026] (all under m_side_mutex)
+    struct ScopeHeld {
+        int64_t frame{-1};
+        float distance{0.0f};
+        float axis_off{0.0f};
+    };
+
+    struct FrameSide {
+        int64_t frame{-1};
+        float side{0.0f};
+    };
+
+    float side_eased() const {
+        const float a = std::abs(m_side_way);
+        return std::copysign(a * a * (3.0f - 2.0f * a), m_side_way);
+    }
+
+    float step_side(int64_t frame) {
+        constexpr float AXIS_IN = 0.022f;  // the eye looks along the scope's axis (the eyes are ~6 cm apart: never both)
+        constexpr float AXIS_OUT = 0.035f;
+        constexpr float ROOM = 0.03f;      // let go this much further away than taken
+        constexpr float SECONDS = 0.3f;    // from between the eyes to an eye
+        constexpr float WAIT_IN = 0.05f;   // held that long before anything moves
+        constexpr float WAIT_OUT = 0.15f;  // a lens lost for less than this changes nothing
+
+        const auto now = std::chrono::steady_clock::now();
+        const float dt = std::clamp(std::chrono::duration<float>(now - m_side_time).count(), 0.0f, 0.034f);
+        m_side_time = now;
+
+        const bool on = scope_eye_view.load(std::memory_order_relaxed);
+        const float reach = scope_eye_distance.load(std::memory_order_relaxed);
+        const auto held = [&](int e, float distance, float axis) {
+            const auto& h = m_held[e];
+            return on && h.frame >= 0 && frame - h.frame >= -1 && frame - h.frame <= 5 && h.distance > 0.0f && h.distance < distance && h.axis_off < axis;
+        };
+
+        const int at = m_side_eye.load(std::memory_order_relaxed);
+
+        if (at < 0) {
+            const int e = m_held[1].axis_off <= m_held[0].axis_off ? 1 : 0;
+            m_side_wait = held(e, reach, AXIS_IN) ? m_side_wait + dt : 0.0f;
+
+            if (m_side_wait > WAIT_IN) {
+                m_side_eye.store(e, std::memory_order_relaxed);
+                m_side_wait = 0.0f;
+            }
+        } else {
+            m_side_wait = held(at, reach + ROOM, AXIS_OUT) ? 0.0f : m_side_wait + dt;
+
+            if (m_side_wait > WAIT_OUT || !on) {
+                m_side_eye.store(-1, std::memory_order_relaxed);
+                m_side_wait = 0.0f;
+            }
+        }
+
+        const int to = m_side_eye.load(std::memory_order_relaxed);
+        const float target = to < 0 ? 0.0f : to == 0 ? -1.0f : 1.0f;
+        m_side_way += std::clamp(target - m_side_way, -dt / SECONDS, dt / SECONDS);
+        return side_eased();
+    }
+
+    std::mutex m_side_mutex{};
+    ScopeHeld m_held[2]{};
+    FrameSide m_side_by_frame[FRAME_KEEP]{};
+    int64_t m_side_frame{-1};
+    float m_side_way{0.0f}; // -1 .. 1, before the easing
+    float m_side_wait{0.0f};
+    std::atomic<int> m_side_eye{-1};
+    std::chrono::steady_clock::time_point m_side_time{};
     struct FrameRect {
         int64_t frame{-1};
         Rect rect{};

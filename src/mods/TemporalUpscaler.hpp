@@ -9,6 +9,7 @@
 #include <cmath>
 #include <format>
 #include <string>
+#include <thread> // [fix168]
 #include <vector>
 #include <mutex>
 #include <unordered_map>
@@ -22,6 +23,7 @@
 #include "vr/d3d12/TextureDump.hpp"      // [QUADVIEW] debug frame dump
 #include "vr/d3d12/GpuTimer.hpp"         // [GPU BREAKDOWN] GpuSpans
 #include "vr/d3d12/FsrDirect.hpp"        // [FSR DIRECT 06.11.2026] FSR 4 in the fovea called by the mod
+#include "vr/d3d12/ScopeMotion.hpp"      // [SCOPE PICTURE fix165] how the picture in a scope's lens moves
 #include "vr/d3d12/SuperTAA.hpp"         // [SUPER TAA 16.11.2026] the mod's supersampling TAA in the fovea
 #include "vr/d3d12/SuperTAACapture.hpp"  // [SUPER TAA 16.11.2026] ... and its capture (debug)
 #include "vr/QuadView.hpp"               // [QUADVIEW]
@@ -92,6 +94,7 @@ public:
 #endif
     // [SUPER TAA 16.11.2026] is the supersampling TAA anti-aliasing the fovea (menu, log)
     bool super_taa_failed() const { return m_super_taa_failed; }
+    bool super_taa_new() const { return m_super_taa.last_crisp(); } // [CRISP fix171] the new kind made the last image
     // [PERIPHERY SUPER fix80 17.11.2026] what the last frame's periphery got (0 = the light TAA, 1 = the supersampling TAA
     // with an image of the wide view's size, 2 = of twice that size) and, when it is less than asked for, why
     enum PeripheryWhy : uint32_t { PW_NONE = 0, PW_NOT_SHARED, PW_FAILED, PW_SIZES, PW_NO_2X, PW_NO_IMAGE, PW_DENSE };
@@ -408,6 +411,107 @@ private:
 
     UiViewMatrices m_ui_views_by_frame[3][8]{};
     bool ui_view_matrices(size_t view, int64_t frame, UiViewMatrices& out) const;
+
+    // [SCOPE LENS fix160 22.12.2026] Where the ScopeCamera (RE4: the camera of every scope's picture) stood when a frame was
+    // drawn, taken at its own scene layer's update; scope_lens gives it to a view's supersampling TAA in the view's space.
+    struct ScopePose {
+        int64_t frame{-1};
+        float pos[3]{}; // world
+        float dir[3]{}; // the way it looks
+        float side[3]{};
+        float up[3]{};
+        const void* camera{nullptr};
+        const void* object{nullptr}; // [SCOPE HELD fix173]
+        float tan_half{0.0f}; // [SCOPE PICTURE fix165] tangent of half its field of view
+    };
+
+    ScopePose m_scope_pose_by_frame[8]{};
+#if !REVR_RELEASE
+    // [SCOPE CAPTURE fix164 22.12.2026] the lens of a scope over consecutive frames with what the scope's camera drew (m_sc's
+    // capture with its part on the lens, and more in chain.txt), and everything about that camera in scope_report.txt
+    struct ScopeTarget {
+        std::string name{};
+        ComPtr<ID3D12Resource> res{};
+    };
+
+    void scope_capture_layer(sdk::renderer::layer::Scene* layer, ::RECamera* camera, ::REGameObject* object);
+    void scope_capture_tick();
+    void scope_capture_frame(ID3D12Device* device, ID3D12GraphicsCommandList* cmd, int64_t frame, const d3d12::SuperTAA::Params& sp);
+    std::mutex m_scope_cap_mtx{};
+    std::vector<ScopeTarget> m_scope_targets{};
+    std::string m_scope_report{};
+    std::string m_scope_matrices[8]{};
+    int64_t m_scope_matrices_frame[8]{-1, -1, -1, -1, -1, -1, -1, -1};
+    bool m_scope_cap{false};
+    bool m_scope_cap_placed{false};
+    int m_scope_cap_eye{0};
+    int m_scope_cap_steady{0};
+#endif
+    float m_scope_ndc[2][2]{{9.0f, 9.0f}, {9.0f, 9.0f}}; // the lens's middle in the fovea views (9: not known)
+    void note_scope_layer(sdk::renderer::layer::Scene* layer);
+
+    std::atomic<int64_t> m_scope_seen_frame{-1}; // the last frame with a scope in use
+    // [SCOPE START fix167]
+    void scope_camera_quality(::REComponent* on_camera);
+    void scope_camera_ahead();
+    bool scope_at_the_eye() const; // [SCOPE NEAR fix170]
+    // [SCOPE HELD fix173 23.12.2026] the scope of the weapon in the hand while nobody aims through it (its camera draws nothing)
+    void scope_held_only(::REManagedObject* scope, ::REManagedObject* gun);
+    std::atomic<int64_t> m_scope_close_frame{-1}; // the last frame it was near an eye like that
+    std::mutex m_scope_place_mtx{};
+    const void* m_scope_place_of{nullptr};        // the ScopeCamera object whose lens is known, and where: right, up, along (m)
+    float m_scope_place[3]{};
+    float m_scope_gun_way{-1.0f};                 // how far the ScopeCamera is from the weapon's own place while it draws
+    const void* m_scope_gun_of{nullptr};
+    int m_scope_transform_off{0};                 // frames in a row in which its transform did not say what its layer said
+    const void* m_scope_output{nullptr};
+    float m_scope_quality_set{0.0f};  // the last value set here ...
+    float m_scope_quality_game{0.0f}; // ... and the game's own
+    uint32_t m_scope_ahead_tick{0};
+#if !REVR_RELEASE
+    // [fix168] what a held frame was busy with
+    uint32_t m_scope_start_served{0};
+    uint32_t m_scope_start_made{0};
+    void scope_phase(const char* name, bool begins);
+    std::thread::id m_scope_phase_thread{};
+    std::string m_scope_phase_name{};
+    std::chrono::steady_clock::time_point m_scope_phase_from{};
+    std::vector<std::pair<std::string, float>> m_scope_phases{};
+    std::string m_scope_long{};
+    float m_scope_long_ms{0.0f};
+    const void* m_scope_images{nullptr};
+    std::atomic<uint32_t> m_scope_images_w{0};
+    std::atomic<int> m_scope_start_images{0};
+    std::atomic<int> m_scope_start_log{0};
+    std::chrono::steady_clock::time_point m_scope_frame_time{};
+    float m_scope_frame_ms[32]{};
+    uint32_t m_scope_frame_at{0};
+#endif
+    void scope_lens(size_t view, int64_t frame, d3d12::SuperTAA::Params& sp);
+    void wide_view_place(int64_t frame, quadview::Frusta& fr); // [SCOPE EYE fix172]
+    uint64_t m_wide_place_off{0};
+    bool m_wide_place_moved{false};
+    int m_wide_side_logged{-1};
+    d3d12::ScopeLensTracker m_scope_tracker{}; // [SCOPE LENS fix161] the lens of the scope in use, measured
+    const void* m_scope_camera{nullptr};       // ... whose camera this is
+    // [SCOPE PICTURE fix165] how the picture in the lens moves
+    struct ScopeSample {
+        uint32_t id{0};
+        uint32_t lens{0};
+        d3d12::ScopeMotion::Sample sample{};
+    };
+
+    void scope_picture(size_t view, int64_t frame, d3d12::SuperTAA::Params& sp);
+    d3d12::ScopeMotion m_scope_motion{};
+    float m_scope_motion_radius{0.0f};         // ... learned with a lens of this size
+    uint32_t m_scope_lens_id{1};               // counts the lenses learned
+    size_t m_scope_eye{1};                     // the eye that looks through the scope
+    uint32_t m_scope_sample_id{0};
+    uint32_t m_scope_founds{0};
+    ScopeSample m_scope_samples[32]{};
+    uint32_t m_scope_maps{0};
+    uint32_t m_scope_tick{0};
+    int64_t m_scope_eval_frame{-1}; // the frame whose passes are recorded (periphery_super_taa)
     std::array<d3d12::UiMotion::Block, 3> ui_motion_blocks(ID3D12Device* device, int32_t frame, bool want_report);
     d3d12::UiMotion m_ui_motion{};
     std::string m_ui_motion_report{};

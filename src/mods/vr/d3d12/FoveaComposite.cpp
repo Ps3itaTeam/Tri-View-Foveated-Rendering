@@ -9132,10 +9132,32 @@ float wide_block_luma(int2 b, float lp) {
 // rectangle weight 0); the gaussian along x per row of the tile, then along y (the same sums as the 2-D blur, 34 instead
 // of 289 products per block)
 #define LIGHT_T (8 + 2 * LIGHT_R)
+// [SCOPE NEAR fix170 22.12.2026] (g_light_p.w >= 2) a block beside something the wide view did not see tells nothing of the
+// light: next to a rifle scope held at the eye the few columns left at the gap's edge show another part of the scene than
+// the fovea does, and their difference was spread over the whole gap (a shadow beside the scope). Such a block, and the
+// blocks around it, do not count; and where hardly any block counts there is no light to add.
+float light_seen(int2 b, int2 nb, uint base) {
+    float seen = 1.0;
+
+    [unroll] for (int y = -1; y <= 1; ++y) {
+        [unroll] for (int x = -1; x <= 1; ++x) {
+            const int2 c = b + int2(x, y);
+
+            if (c.x >= 0 && c.y >= 0 && c.x < nb.x && c.y < nb.y) {
+                const int2 in_rect = min(int2(LIGHT_BLOCK, LIGHT_BLOCK), int2(g_rect_size) - c * LIGHT_BLOCK);
+                const float whole = float(in_rect.x * in_rect.y) / float(LIGHT_BLOCK * LIGHT_BLOCK);
+                seen = min(seen, g_lsum[base + uint(c.y) * LIGHT_MAX + uint(c.x)].w >= 0.98 * whole ? 1.0 : 0.0);
+            }
+        }
+    }
+
+    return seen;
+}
+
 groupshared float4 s_bp[LIGHT_T * LIGHT_T];
 groupshared float3 s_bf[LIGHT_T * LIGHT_T];
 groupshared float4 s_hd[LIGHT_T * 8]; // per tile row and output column: sum g w (periphery - fovea), sum g w
-groupshared float2 s_hl[LIGHT_T * 8]; //   sum g w luma periphery, sum g w luma fovea
+groupshared float3 s_hl[LIGHT_T * 8]; //   sum g w luma periphery, sum g w luma fovea; [fix170] sum g inside the rectangle
 groupshared float  s_gw[2 * LIGHT_R + 1];
 
 [numthreads(8, 8, 1)]
@@ -9143,6 +9165,7 @@ void light_blur(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : 
     const int2 nb = int2(light_blocks());
     const int2 o = int2(gid.xy) * 8 - LIGHT_R;
     const uint base = g_slot * 2 * LIGHT_SLOT;
+    const bool gaps_out = g_light_p.w > 1.5; // [SCOPE NEAR fix170]
 
     if (gi < 2 * LIGHT_R + 1) {
         const float sigma = max(g_light_p.x, 0.5);
@@ -9158,6 +9181,10 @@ void light_blur(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : 
         if (b.x >= 0 && b.y >= 0 && b.x < nb.x && b.y < nb.y) {
             pm = g_lsum[base + uint(b.y) * LIGHT_MAX + uint(b.x)];
             fm = g_lsum[base + LIGHT_SLOT + uint(b.y) * LIGHT_MAX + uint(b.x)].rgb;
+
+            [branch] if (gaps_out) {
+                pm.w *= light_seen(b, nb, base);
+            }
         }
 
         s_bp[i] = pm;
@@ -9171,7 +9198,8 @@ void light_blur(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : 
         const uint row = j / 8;
         const uint col = j % 8;
         float4 hd = 0.0;
-        float2 hl = 0.0;
+        float3 hl = 0.0;
+        const int2 b0 = o + int2(int(col), int(row));
 
         [loop] for (uint k = 0; k < 2 * LIGHT_R + 1; ++k) {
             const uint at = row * LIGHT_T + col + k;
@@ -9179,7 +9207,9 @@ void light_blur(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : 
             const float3 fm = s_bf[at];
             const float w = pm.w * s_gw[k];
             hd += float4(w * (pm.rgb - fm), w);
-            hl += float2(w * dot(pm.rgb, LUMA), w * dot(fm, LUMA));
+            const int bx = b0.x + int(k);
+            const float inside = b0.y >= 0 && b0.y < nb.y && bx >= 0 && bx < nb.x ? 1.0 : 0.0;
+            hl += float3(w * dot(pm.rgb, LUMA), w * dot(fm, LUMA), s_gw[k] * inside);
         }
 
         s_hd[j] = hd;
@@ -9196,7 +9226,7 @@ void light_blur(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : 
 
     // along y
     float4 sd = 0.0;
-    float2 sl = 0.0;
+    float3 sl = 0.0;
 
     [loop] for (uint k2 = 0; k2 < 2 * LIGHT_R + 1; ++k2) {
         const uint at = (tid.y + k2) * 8 + tid.x;
@@ -9209,7 +9239,7 @@ void light_blur(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : 
     if (sd.w > 0.0) {
         // [GLOW 13.11.2026] RE7: the glow the game draws around the sun only in a view that has the sun in it (the fovea
         // views without it: the periphery up to 3.5x brighter at the top of the fovea) is far above the 35 % limit
-        const bool automatic = g_light_p.w > 0.5;
+        const bool automatic = g_light_p.w - (gaps_out ? 2.0 : 0.0) > 0.5;
         const float limit = g_light_p.y > 0.0 ? g_light_p.y : (automatic ? 4.0 : LIGHT_LIMIT);
         const float level = max(sl.x, sl.y) / sd.w;
         float3 est = sd.rgb / sd.w;
@@ -9248,6 +9278,11 @@ void light_blur(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : 
 
         if (g_light_p.z > 0.5) {
             res = max(res, 0.0);
+        }
+
+        // [SCOPE NEAR fix170] less than half of the blocks around counted: less light, none where none did
+        if (gaps_out) {
+            res *= saturate(2.0 * sd.w / max(sl.z, 1e-6));
         }
     }
 
@@ -11611,7 +11646,7 @@ bool EyeCompose::dispatch(ID3D12Device* device, ID3D12GraphicsCommandList* cmd, 
     k.light[0] = std::clamp(p.light_px, 16.0f, 64.0f) / (float)LIGHT_BLOCK; // [LIGHT 02.11.2026] the blur in blocks
     k.light[1] = std::clamp(p.light_limit, 0.0f, 8.0f);                      // [GLOW 13.11.2026]
     k.light[2] = p.light_add_only ? 1.0f : 0.0f;
-    k.light[3] = p.light_auto ? 1.0f : 0.0f;                                  // [AUTO LIGHT 14.11.2026]
+    k.light[3] = (p.light_auto ? 1.0f : 0.0f) + (p.light_gaps_out ? 2.0f : 0.0f); // [AUTO LIGHT 14.11.2026] [SCOPE NEAR fix170]
 
     // [MENUS fix81] the jitter as UV offsets (of the image the fovea's interface is read from, of the wide view's colour)
     if (fovea_ui_ok || pair_ok) {

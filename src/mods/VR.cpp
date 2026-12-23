@@ -4539,7 +4539,7 @@ Matrix4x4f VR::get_current_eye_transform(bool flip) {
 
             if (mode >= 1) {
                 qs.views_game_logic.fetch_add(1, std::memory_order_relaxed);
-                return get_center_eye_transform();
+                return get_center_eye_transform(flip);
             }
 
             qs.views_logic_kept.fetch_add(1, std::memory_order_relaxed);
@@ -4547,21 +4547,21 @@ Matrix4x4f VR::get_current_eye_transform(bool flip) {
             qs.views_other_threads.fetch_add(1, std::memory_order_relaxed);
 
             if (qs.test_head_all_threads.load(std::memory_order_relaxed)) {
-                return get_center_eye_transform(); // [FLICKER TEST 15.11.2026]
+                return get_center_eye_transform(flip); // [FLICKER TEST 15.11.2026]
             }
         } else {
             qs.views_jobs_outside.fetch_add(1, std::memory_order_relaxed);
 
             if (mode >= 2) {
                 qs.views_game_logic.fetch_add(1, std::memory_order_relaxed);
-                return get_center_eye_transform();
+                return get_center_eye_transform(flip);
             }
         }
     }
 
-    // [MONO PERIPHERY] the shared wide view sits between the eyes (nothing to flip there)
+    // [MONO PERIPHERY] the shared wide view sits between the eyes (flipped like the eyes once it is not in the middle, [SCOPE EYE fix173])
     if (is_using_multipass() && m_multipass.pass == (uint32_t)CENTER_EYE) {
-        return get_center_eye_transform();
+        return get_center_eye_transform(flip);
     }
 
     std::shared_lock _{get_runtime()->eyes_mtx};
@@ -4582,7 +4582,10 @@ Matrix4x4f VR::get_current_eye_transform(bool flip) {
 
 // [MONO PERIPHERY 27.10.2026] eye-to-head transform of the shared wide view: halfway between the two eyes (their
 // zoomed offsets), with the left eye's orientation
-Matrix4x4f VR::get_center_eye_transform() {
+// [SCOPE EYE fix172 23.12.2026] with a scope held at an eye it goes to that eye (quadview::State::wide_side)
+// [fix173] `flip`: as for the eyes, the one to multiply a view matrix with. A view's own shift is the opposite of its camera's,
+// which is why the eyes are asked for swapped there; from the middle there was nothing to swap, and fix172 went to the wrong eye.
+Matrix4x4f VR::get_center_eye_transform(bool flip) {
     if (!is_hmd_active()) {
         return glm::identity<Matrix4x4f>();
     }
@@ -4593,26 +4596,31 @@ Matrix4x4f VR::get_center_eye_transform() {
     thread_local int t_frame = 0;
     thread_local float t_zoom = 0.0f;
     thread_local bool t_valid = false;
-    thread_local Matrix4x4f t_center{};
+    thread_local Matrix4x4f t_center[2]{}; // [SCOPE EYE fix173] as it is, flipped
     const int frame = m_frame_count;
     const float zoom = m_last_zoom_factor;
 
     if (t_valid && t_frame == frame && t_zoom == zoom) {
-        return t_center;
+        return t_center[flip ? 1 : 0];
     }
 
+    const float side = quadview::State::get().wide_side((int64_t)(uint32_t)frame); // [SCOPE EYE fix172]
     std::shared_lock _{get_runtime()->eyes_mtx};
 
     const auto left = apply_zoom_eye_offset(get_runtime()->eyes[vr::Eye_Left]);
     const auto right = apply_zoom_eye_offset(get_runtime()->eyes[vr::Eye_Right]);
     auto center = left;
-    center[3] = (left[3] + right[3]) * 0.5f;
-    center[3].w = 1.0f;
-    t_center = center;
+
+    for (int i = 0; i < 2; ++i) {
+        center[3] = (left[3] + right[3]) * 0.5f + (right[3] - left[3]) * (0.5f * (i == 0 ? side : -side));
+        center[3].w = 1.0f;
+        t_center[i] = center;
+    }
+
     t_frame = frame;
     t_zoom = zoom;
     t_valid = true;
-    return center;
+    return t_center[flip ? 1 : 0];
 }
 
 // [MONO PERIPHERY 27.10.2026] the smallest frustum holding both eyes' frusta, built on the left eye's projection (same

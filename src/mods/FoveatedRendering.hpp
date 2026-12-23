@@ -231,7 +231,7 @@ private:
 #define QV_DEFAULT(release, other) (other)
 #endif
     const ModCombo::Ptr m_preset{ModCombo::create(generate_name("QuadViewPreset"), {"Sharp", "Balanced", "Fast", "Exact 1/3 (no dynamic resolution)", "Custom"}, QV_DEFAULT(4, 1))};
-    const ModSlider::Ptr m_fraction{ModSlider::create(generate_name("QuadViewFoveaSize"), QV_DEFAULT(0.20f, 0.25f), 0.60f, QV_DEFAULT(0.25f, 0.40f))};
+    const ModSlider::Ptr m_fraction{ModSlider::create(generate_name("QuadViewFoveaSize"), QV_DEFAULT(0.20f, 0.25f), 0.60f, QV_DEFAULT(0.28f, 0.40f))};
     const ModSlider::Ptr m_ratio{ModSlider::create(generate_name("QuadViewFoveaRatio"), 1.0f, 1.6f, QV_DEFAULT(1.0f, 1.20f))};
     // ([NO PLUGIN fix91 19.11.2026] the upscaler plugin's method was chosen here, key QuadViewUpscaler: there is no plugin)
     // light TAA of the periphery: history weight
@@ -275,6 +275,10 @@ private:
     const ModToggle::Ptr m_staa_luma{ModToggle::create(generate_name("QuadViewSuperTAA_LumaWeight"), true)};
     const ModToggle::Ptr m_staa_lighter{ModToggle::create(generate_name("QuadViewSuperTAA_LighterPass"), false)};
     const ModToggle::Ptr m_staa_lanczos{ModToggle::create(generate_name("QuadViewSuperTAA_Lanczos"), false)};
+    // [CRISP fix171 22.12.2026] the new kind or the one of fix170 (chosen while playing), the new one's two values
+    const ModCombo::Ptr m_staa_kind{ModCombo::create(generate_name("QuadViewSuperTAA_Kind"), {"New (sharper, fewer trails)", "Classic (as before)"}, 0)};
+    const ModSlider::Ptr m_staa_new_stability{ModSlider::create(generate_name("QuadViewSuperTAA_NewStability"), 1.0f, 16.0f, 1.950f)};
+    const ModSlider::Ptr m_staa_new_sharpen{ModSlider::create(generate_name("QuadViewSuperTAA_NewSharpen"), 0.0f, 1.0f, 0.35f)};
     // [FOVEA TAA 28.10.2026] the mod's TAA in the fovea (see quadview::FoveaTaaSettings for the meaning and defaults)
     const ModSlider::Ptr m_ftaa_feedback{ModSlider::create(generate_name("QuadViewFoveaTAA_Feedback"), 0.50f, 0.98f, 0.90f)};
     const ModSlider::Ptr m_ftaa_clip{ModSlider::create(generate_name("QuadViewFoveaTAA_Clip"), 0.50f, 2.50f, 1.00f)};
@@ -328,6 +332,15 @@ private:
     const ModSlider::Ptr m_feather{ModSlider::create(generate_name("QuadViewFeather"), 0.0f, 0.50f, QV_DEFAULT(0.105f, 0.10f))};
     const ModSlider::Ptr m_deadzone{ModSlider::create(generate_name("QuadViewDeadzone"), 0.0f, 0.05f, QV_DEFAULT(0.005f, 0.015f))};
     const ModToggle::Ptr m_center_when_zoomed{ModToggle::create(generate_name("QuadViewCenterWhenZoomed"), true)};
+    const ModToggle::Ptr m_scope_no_trails{ModToggle::create(generate_name("QuadViewScopeNoTrails"), true)}; // [SCOPE LENS fix160]
+    const ModToggle::Ptr m_scope_picture{ModToggle::create(generate_name("QuadViewScopePicture"), true)}; // [SCOPE PICTURE fix165]
+    const ModSlider::Ptr m_scope_sharp{ModSlider::create(generate_name("QuadViewScopeSharp"), 0.0f, 1.0f, 0.6f)};
+    const ModSlider::Ptr m_scope_quality{ModSlider::create(generate_name("QuadViewScopeQuality"), 0.0f, 2.0f, 0.6f)}; // [SCOPE START fix167]
+    const ModToggle::Ptr m_scope_near{ModToggle::create(generate_name("QuadViewScopeNear"), true)};   // [SCOPE NEAR fix170]
+    const ModToggle::Ptr m_scope_eye_view{ModToggle::create(generate_name("QuadViewScopeEyeView"), true)}; // [SCOPE EYE fix172]
+    const ModSlider::Ptr m_scope_eye_distance{ModSlider::create(generate_name("QuadViewScopeEyeDistance"), 6.0f, 25.0f, 12.0f)}; // (cm)
+    const ModToggle::Ptr m_scope_pool{ModToggle::create(generate_name("QuadViewScopeMemory"), true)}; // [SCOPE POOL fix169]
+    const ModToggle::Ptr m_scope_show_lens{ModToggle::create(generate_name("QuadViewScopeShowLens"), false)}; // (not kept: a test)
 
     const ModSlider::Ptr m_smoothing{ModSlider::create(generate_name("GazeSmoothing"), 0.5f, 10.0f, 2.0f)};
     const ModToggle::Ptr m_invert_x{ModToggle::create(generate_name("GazeInvertX"), false)};
@@ -372,7 +385,7 @@ private:
     ValueList m_options{
         *m_mode, *m_preset, *m_fraction, *m_ratio, *m_taa_feedback, *m_fovea_aa, *m_ftaa_feedback, *m_ftaa_clip, *m_ftaa_filter,
         *m_ftaa_new_soft, *m_ftaa_motion, *m_ftaa_depth, *m_ftaa_sharpen, *m_ftaa_dilate, *m_ftaa_catmull, *m_ftaa_luma, *m_ftaa_fast,
-        *m_brightness_match, *m_tone_match, *m_periphery_light, *m_light_px, *m_feather, *m_deadzone, *m_center_when_zoomed, *m_smoothing, *m_invert_x, *m_invert_y, *m_offset_x, *m_offset_y,
+        *m_brightness_match, *m_tone_match, *m_periphery_light, *m_light_px, *m_feather, *m_deadzone, *m_center_when_zoomed, *m_scope_no_trails, *m_scope_picture, *m_scope_sharp, *m_scope_quality, *m_scope_pool, *m_scope_near, *m_scope_eye_view, *m_scope_eye_distance, *m_smoothing, *m_invert_x, *m_invert_y, *m_offset_x, *m_offset_y,
         *m_declare_sdk, *m_log_periodic, *m_mono_periphery, *m_head_view_logic, *m_hole_fill, *m_item_beams, *m_early_imgui, *m_desktop_mirror, *m_small_window, *m_ui_motion, *m_direct_8bit,
         *m_skip_fovea_ui_update, *m_gpu_guard_opt, *m_gpu_guard_start_pct, *m_ui_around, *m_diag_off, *m_debug_dred,
         *m_fovea_ray_tracing,
@@ -380,6 +393,7 @@ private:
         *m_staa_scale, *m_staa_stability, *m_staa_hist_sharp, *m_staa_sharpen, *m_staa_follow, *m_staa_follow_thr, *m_staa_follow_mem,
         *m_staa_protect, *m_staa_protect_range, *m_staa_protect_spark, *m_staa_protect_mem, *m_staa_arrive,
         *m_staa_filter, *m_staa_clip, *m_staa_motion, *m_staa_depth, *m_staa_luma, *m_staa_lighter, *m_staa_lanczos,
+        *m_staa_kind, *m_staa_new_stability, *m_staa_new_sharpen, // [CRISP fix171]
         // [PERIPHERY SUPER fix80 17.11.2026]
         *m_periphery_aa,
         // [STABLE DEPTH, MENUS fix81 17.11.2026]

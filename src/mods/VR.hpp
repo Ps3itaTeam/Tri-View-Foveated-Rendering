@@ -316,7 +316,7 @@ public:
     Matrix4x4f get_union_projection_matrix();
     // [NEAR CLIP 09.11.2026] the smallest near clip plane the VR cameras get (0 = the game's own); see m_near_clip_min
     float get_near_clip_min() const { return (std::max)(m_near_clip_min->value(), 0.0f); }
-    Matrix4x4f get_center_eye_transform();
+    Matrix4x4f get_center_eye_transform(bool flip = false);
     void publish_frusta(); // -> quadview::State (geometry for the reprojection shader), once per frame
 
     // a clone the technique does not use (left over from another setting): its scene layer is switched off

@@ -50,6 +50,7 @@ struct SuperTAACapture {
     static constexpr int IDLE_FRAMES = 90;
     using DepthPart = std::function<bool(ID3D12Resource* depth, ID3D12Resource* target, uint32_t x, uint32_t y, uint32_t w, uint32_t h)>;
     void start(int, uint32_t) {}
+    void set_centre(float, float) {}
     bool tick() { return false; }
     void cancel() {}
     bool busy() const { return false; }
@@ -78,6 +79,8 @@ struct SuperTAACapture {
 
     // frames: 1..MAX_FRAMES; part: side of the square in render pixels (64..512, even)
     void start(int frames, uint32_t part);
+    // [SCOPE CAPTURE fix164] the part's middle in the view (0..1; start() sets the view's middle), before the first record()
+    void set_centre(float u, float v) { m_centre[0] = u; m_centre[1] = v; }
     // once per frame before the passes; false = nothing under way
     bool tick();
     // everything dropped (the images it read are going away)
@@ -117,6 +120,7 @@ private:
     std::array<TextureDump, MAX_FRAMES> m_dumps{};
     int m_frames{16};
     uint32_t m_part{256};
+    float m_centre[2]{0.5f, 0.5f};
     int m_warm{0};          // frames left before the recording starts
     int m_next{-1};         // frame being recorded (0..frames-1); -1 = none
     int m_done{0};          // frames recorded
