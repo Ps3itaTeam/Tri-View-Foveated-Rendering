@@ -162,6 +162,18 @@ The mod comes already configured. Depending on your headset and PC, try these op
 | **Outside area anti-aliasing** | Sharp (2x) | **Light** is a good balance. **Lightest** is the cheapest and softest. |
 | **Lower the anti-aliasing when the GPU can't keep up** | On, 89% | When the GPU needs more than this share of each frame's time, the anti-aliasing is lowered step by step, then goes back up. The share follows your headset's refresh rate by itself; the slider also shows the milliseconds (9.9 ms at 90 Hz, 7.4 ms at 120 Hz). **Lower** = steps in sooner (smoother, softer); **higher** = later (sharper, may stutter). |
 
+### Using Fixed mode? Make the sharp area bigger
+
+In **Fixed** mode the sharp area stays in the middle and does not follow your eyes, so when you look to the side you can notice the less sharp image around it. A bigger sharp area hides it.
+
+1. **Raise "Sharp area size" as much as you can.** Go up a little at a time while you play.
+2. **If the FPS start to drop,** lower it a little, until you are back at your target FPS (for example 90).
+3. **If the sharp area is now too small** and you clearly notice the less sharp image around it, raise the size again until you don't notice it, or only a little. To get back to your target FPS, do one of these instead:
+   - lower the resolution a little in SteamVR, or
+   - raise **"Sharp area upscaling"** a little at a time, until you reach your target FPS.
+
+With eye tracking this is usually not needed: the sharp area is always where you look.
+
 ### Advanced Options
 
 Most of these are tuned for my setup. If something looks wrong or runs badly on your hardware, try these first:
