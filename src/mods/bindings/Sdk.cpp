@@ -1818,6 +1818,11 @@ void bindings::open_sdk(ScriptState* s) {
             return sol::make_object(s->lua(), (T*)detail::FAKE_OBJECT_ADDR);
         };
 
+        // [DIRECT RELEASE 24.12.2026] what obj:release() did, without a Lua function and its lookup for every object
+        lua["__REManagedObjectPtrInternalRelease"] = [](sol::this_state s, T* obj) {
+            api::re_managed_object::release(s, (::REManagedObject*)obj, false);
+        };
+
         lua.do_string(R"(
             local fake_obj = __REManagedObjectPtrInternalCreate()
             local mt = getmetatable(fake_obj)
@@ -1825,12 +1830,11 @@ void bindings::open_sdk(ScriptState* s) {
             fake_obj = nil
             collectgarbage("collect")
 
-            mt.__gc = function(obj)
-                obj:release()
-            end
+            mt.__gc = __REManagedObjectPtrInternalRelease
         )");
 
         lua["__REManagedObjectPtrInternalCreate"] = sol::make_object(lua, sol::nil);
+        lua["__REManagedObjectPtrInternalRelease"] = sol::make_object(lua, sol::nil);
     };
 
     create_managed_object_ptr_gc((::REManagedObject*)nullptr);

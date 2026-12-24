@@ -601,6 +601,30 @@ ScriptState::ScriptState(const ScriptState::GarbageCollectionData& gc_data,bool 
         }
     );
 
+    // [EMPTY DESTRUCTORS 24.12.2026] sol gives every value of these types a destructor, which does nothing for them, but Lua
+    // must keep such a value for one more collection, call it and only then free it. The scripts make thousands per
+    // frame: without it, collecting them costs less than half.
+    const auto drop_empty_destructor = [this]<typename T>(std::type_identity<T>) {
+        static_assert(std::is_trivially_destructible_v<T>);
+        lua_State* l = m_lua;
+
+        for (const auto& name : {sol::usertype_traits<T>::metatable(), sol::usertype_traits<const T>::metatable()}) {
+            if (luaL_getmetatable(l, name.c_str()) == LUA_TTABLE) {
+                lua_pushstring(l, "__gc");
+                lua_pushnil(l);
+                lua_rawset(l, -3);
+            }
+
+            lua_pop(l, 1);
+        }
+    };
+
+    drop_empty_destructor(std::type_identity<Vector2f>{});
+    drop_empty_destructor(std::type_identity<Vector3f>{});
+    drop_empty_destructor(std::type_identity<Vector4f>{});
+    drop_empty_destructor(std::type_identity<Matrix4x4f>{});
+    drop_empty_destructor(std::type_identity<glm::quat>{});
+
     m_lua.new_usertype<REFramework>("REFramework",
         "save_config", &REFramework::request_save_config,
         "is_drawing_ui", &REFramework::is_drawing_ui,
@@ -860,7 +884,7 @@ void ScriptState::on_application_entry(size_t hash) {
                     const auto now = std::chrono::high_resolution_clock::now();
 
                     if (m_gc_data.gc_mode == ScriptState::GarbageCollectionMode::GENERATIONAL) {
-                        lua_gc(m_lua, LUA_GCSTEP, 1);
+                        gc_step_generational();
                     } else {
                         while (lua_gc(m_lua, LUA_GCSTEP, 1) == 0) {
                             if (std::chrono::high_resolution_clock::now() - now >= m_gc_data.gc_budget) {
@@ -1109,7 +1133,47 @@ void ScriptState::delegate_callback(sdk::VMContext* ctx, REManagedObject* obj) {
     }
 }
 
+// [SPREAD GC 24.12.2026] The generational collector is the cheapest one per frame, but objects that a script keeps in its
+// own variables count as old at once, so the heap still grows and Lua then collects ALL of it in one frame: with the
+// scripts of a VR gameplay mod about every 1000 frames, 6 ms or more where the other frames take 0.05 ms. Shortly before Lua would do
+// that, the same collection runs here in small steps, a little per frame, and only the last part (marking what is left)
+// is done at once, as Lua does it anyway. Same average cost, a third of the longest frame.
+void ScriptState::gc_step_generational() {
+    lua_State* l = m_lua;
+    const auto g = G(l);
+
+    if (!m_gc_spreading) {
+        const size_t base = g->GCestimate; // after the last full collection
+        const size_t early = base / 400 * 3 * m_gc_data.gc_major_multiplier; // Lua's own limit is base / 100 * multiplier
+
+        if (gettotalbytes(g) <= base + early) {
+            lua_gc(l, LUA_GCSTEP, 1);
+            return;
+        }
+
+        lua_gc(l, LUA_GCINC, 0, 100, 10); // steps of 1 KB, about 0.03 ms each
+        m_gc_spreading = true;
+        return;
+    }
+
+    const auto start = std::chrono::high_resolution_clock::now();
+    const auto budget = std::chrono::microseconds{gettotalbytes(g) > g->GCestimate * 4 ? 1500 : 300};
+
+    while (lua_gc(l, LUA_GCSTEP, 0) == 0) {
+        if (std::chrono::high_resolution_clock::now() - start >= budget) {
+            return;
+        }
+    }
+
+    // the garbage is gone: back to the generational mode
+    lua_gc(l, LUA_GCGEN, m_gc_data.gc_minor_multiplier, m_gc_data.gc_major_multiplier);
+    lua_gc(l, LUA_GCSTEP, 0); // otherwise it would wait until the heap has doubled
+    m_gc_spreading = false;
+}
+
 void ScriptState::gc_data_changed(GarbageCollectionData data) {
+    m_gc_spreading = false;
+
     // Handler
     switch (data.gc_handler) {
     case ScriptState::GarbageCollectionHandler::REFRAMEWORK_MANAGED:

@@ -275,6 +275,8 @@ private:
     TablePool m_table_pool{};
 
     GarbageCollectionData m_gc_data{};
+    bool m_gc_spreading{false}; // the full collection of the generational mode is under way, a little per frame
+    void gc_step_generational();
     bool m_is_main_state;
     std::recursive_mutex m_execution_mutex{};
 
