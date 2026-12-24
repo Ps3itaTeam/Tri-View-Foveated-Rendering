@@ -302,7 +302,9 @@ private:
     // the guard steps in. Up to fix137 it was the headset's frame time less 1.2 ms (9.9 ms at 90 Hz), the default.
     // [GUARD START % fix150 24.11.2026] now a share of the headset's frame time (0.70 .. 1.00, steps of 0.01), so it fits
     // every refresh rate: 0.891 = 9.9 ms at 90 Hz, fix138's default. New key: the old one held milliseconds.
-    const ModSlider::Ptr m_gpu_guard_start_pct{ModSlider::create(generate_name("QuadViewLighterWhenGpuLateFromFrameShare"), 0.70f, 1.00f, 0.891f)};
+    // [fix179 24.12.2026] 0.95 (10.6 ms at 90 Hz) for everybody, also over the value saved by an earlier version: a new key
+    // (it was QuadViewLighterWhenGpuLateFromFrameShare). What is set in the menu from now on is kept.
+    const ModSlider::Ptr m_gpu_guard_start_pct{ModSlider::create(generate_name("QuadViewLighterWhenGpuLateFromShare"), 0.70f, 1.00f, 0.95f)};
     // [fix94 19.11.2026] the periphery's interface collected only around it (quadview::Settings::ui_steady_around), off
     // unless switched on; and the diagnostics off: no GPU timestamps (kept while the GPU guard is on: it reads them), no
     // periodic log line, no layer timing, no video memory sample. The tests switch the timestamps on while they run.
