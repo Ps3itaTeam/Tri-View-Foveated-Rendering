@@ -156,10 +156,13 @@ bool dump_file(const std::string& filepath, sol::object obj, sol::object indent_
 
     auto path = detail::get_datadir() / filepath;
 
+    // The text first, then the file: dump() can throw, and the file would already have been emptied (from REFramework #1795).
+    const auto contents = detail::encode_any(obj).dump(indent);
+
     fs::create_directories(path.parent_path());
 
     std::ofstream f{path};
-    f << detail::encode_any(obj).dump(indent);
+    f << contents;
     return true;
 } catch (const std::exception& e) {
     REVR_LOG(spdlog::error("[JSON] Failed to dump file {}: {}", filepath, e.what()));

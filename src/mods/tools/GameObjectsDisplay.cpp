@@ -155,7 +155,7 @@ void GameObjectsDisplay::on_present() {
         }
     }
 
-    if (m_effect_dirty) {
+    if (m_effect_dirty && m_d3d12.effect_no_tex != nullptr) { // not there before the display is on
         m_d3d12.effect_no_tex->SetAlpha(m_effect_alpha);
         m_effect_dirty = false;
     }

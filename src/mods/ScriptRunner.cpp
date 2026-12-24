@@ -1740,6 +1740,7 @@ void ScriptRunner::reset_scripts() {
     // the FirstPerson mod would attempt to hook an already hooked function
     m_main_state.reset();
     m_states.clear();
+    m_states_to_delete.clear(); // destroyed above: an old address could match a new state (REFramework #1893)
 
     m_has_any_transform_updates = false;
 
@@ -1778,12 +1779,23 @@ void ScriptRunner::reset_scripts() {
     package_path = package_path + ";" + autorun_path.string() + "/?/init.lua";
     package_path = package_path + ";" + autorun_path.string() + "/?.dll";
 
-    m_main_state->lua()["package"]["path"] = package_path;
+    // Every script gets back the path of the registry when it is done, so the autorun folder has to be in that one: with
+    // package.path alone, a script could load its modules only while it was starting, not later in the game (REFramework #1863).
+    m_main_state->lua().registry()["package_path"] = package_path;
 
     for (auto&& entry : std::filesystem::directory_iterator{autorun_path}) {
         auto&& path = entry.path();
 
         if (path.has_extension() && path.extension() == ".lua") {
+            // A file name that Windows' code page can't represent made string() throw and closed the game (REFramework #1916):
+            // such a script is skipped.
+            try {
+                (void)path.string();
+            } catch (const std::system_error&) {
+                REVR_LOG(spdlog::error("[ScriptRunner] Skipping a script: its name has characters the code page can't represent"));
+                continue;
+            }
+
             if (!m_loaded_scripts_map.contains(path.filename().string())) {
                 m_loaded_scripts_map.emplace(path.filename().string(), true);
             }

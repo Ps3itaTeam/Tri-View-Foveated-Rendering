@@ -1,5 +1,9 @@
 #include "utility/ReleaseBuild.hpp" // [RELEASE SWITCH fix141] REVR_RELEASE, REVR_LOG
+#include <iterator>
+#include <string_view>
+
 #include <spdlog/spdlog.h>
+#include <utility/String.hpp>
 
 #include "WindowFilter.hpp"
 
@@ -15,8 +19,9 @@ WindowFilter& WindowFilter::get() {
 }
 
 WindowFilter::WindowFilter() {
-    // We create a job thread because GetWindowTextA can actually deadlock inside
-    // the present thread...
+    // We create a job thread because reading a window's title can actually deadlock inside
+    // the present thread... InternalGetWindowText reads it without a message to the window's thread: GetWindowText waits for
+    // that thread, which can be waiting for m_mutex in is_filtered (REFramework, 9fa0902).
     m_job_thread = std::make_unique<std::jthread>([this](std::stop_token s){
         while (!s.stop_requested()) {
             std::this_thread::sleep_for(std::chrono::milliseconds{100});
@@ -30,10 +35,12 @@ WindowFilter::WindowFilter() {
             std::scoped_lock _{m_mutex};
 
             for (const auto hwnd : m_window_jobs) {
-                char window_name[256]{};
-                if (GetWindowTextA(hwnd, window_name, sizeof(window_name)) != 0) {
-                    REVR_LOG(spdlog::info("[WindowFilter] Encountered new window: {}", window_name));
+#if !REVR_RELEASE // for the log only
+                wchar_t window_name[256]{};
+                if (InternalGetWindowText(hwnd, window_name, (int)std::size(window_name)) != 0) {
+                    REVR_LOG(spdlog::info("[WindowFilter] Encountered new window: {}", utility::narrow(window_name)));
                 }
+#endif
 
                 if (is_filtered_nocache(hwnd)) {
                     filter_window(hwnd);
@@ -80,16 +87,16 @@ bool WindowFilter::is_filtered(HWND hwnd) {
 
 bool WindowFilter::is_filtered_nocache(HWND hwnd) {
     // get window name
-    char window_name[256]{};
-    GetWindowTextA(hwnd, window_name, sizeof(window_name));
+    wchar_t window_name[256]{};
+    InternalGetWindowText(hwnd, window_name, (int)std::size(window_name));
 
-    const auto sv = std::string_view{window_name};
+    const auto sv = std::wstring_view{window_name};
 
-    if (sv.find("UE4SS") != std::string_view::npos) {
+    if (sv.find(L"UE4SS") != std::wstring_view::npos) {
         return true;
     }
 
-    if (sv.find("PimaxXR") != std::string_view::npos) {
+    if (sv.find(L"PimaxXR") != std::wstring_view::npos) {
         return true;
     }
 
