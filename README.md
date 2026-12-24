@@ -54,6 +54,7 @@ Claude is great at writing code, but much less good at solving problems or comin
 ## Features
 
 - **TRI-VIEW Foveated Rendering:** fixed, or following your eyes with eye tracking.
+- **Both eyes see the same image:** no more shadows, leaves, bushes or other objects that show up in only one eye, and no more brightness difference between the two eyes.
 - **A new anti-aliasing:** a supersampling TAA made for VR, for both the sharp area and the area around it.
 - **Automatic GPU relief:** when the GPU needs more than a frame time you choose, the anti-aliasing is lowered a little, step by step, and goes back up when there is room again.
 - **Steady image:** fixes for flickering outlines, flickering lights, menu ghosting and trails behind the HUD.
