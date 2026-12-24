@@ -163,6 +163,9 @@ The mod comes already configured. Depending on your headset and PC, try these op
 | **Outside area anti-aliasing** | Sharp (2x) | **Light** is a good balance. **Lightest** is the cheapest and softest. |
 | **Lower the anti-aliasing when the GPU can't keep up** | On, 95% | When the GPU needs more than this share of each frame's time, the anti-aliasing is lowered step by step, then goes back up. The share follows your headset's refresh rate by itself; the slider also shows the milliseconds (10.6 ms at 90 Hz, 7.9 ms at 120 Hz). **Lower** = steps in sooner (smoother, softer); **higher** = later (sharper, may stutter). |
 
+> [!IMPORTANT]
+> **After changing "Sharp area size", wait 10–15 seconds before judging the result.** Whether you raise or lower it, the FPS drops right after the change. This is normal: the game needs a few seconds to settle, then it gradually runs smoothly again.
+
 ### Using Fixed mode? Make the sharp area bigger
 
 In **Fixed** mode the sharp area stays in the middle and does not follow your eyes, so when you look to the side you can notice the less sharp image around it. A bigger sharp area hides it.
