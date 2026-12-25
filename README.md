@@ -175,8 +175,8 @@ The mod comes already configured. Depending on your headset and PC, try these op
 | | 3 views (default) | 4 views |
 |---|---|---|
 | **How it works** | The game draws the wide view once, and the mod fits it to each eye. | The game draws a wide view for each eye. |
-| **Good** | The fastest. Both eyes get the same shadows, leaves and other small details. | Next to your arms, hands and weapon you see the real scene, with the right depth. Nothing has to be filled in. |
-| **Not so good** | Next to your arms, hands and weapon a thin strip is missing from the shared view, so the mod fills it in. | More work for the CPU and the GPU, and more video memory. Small things like shadows or leaves can differ a little between the two eyes. |
+| **Good** | The fastest. | Next to your arms, hands and weapon you see the real scene, with the right depth. Nothing has to be filled in. |
+| **Not so good** | Next to your arms, hands and weapon a thin strip is missing from the shared view, so the mod fills it in. | More work for the CPU and the GPU, and more video memory. |
 
 Start with 3 views. If you try 4 views and the FPS drop, go back to 3 views or make the sharp area smaller. After changing it, wait 10–15 seconds before judging the result.
 

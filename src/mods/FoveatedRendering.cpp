@@ -8419,7 +8419,6 @@ void FoveatedRendering::draw_settings() {
                "4 views: the game draws it for each eye. Nothing has to be filled in, so what is next to your arms\n"
                "  and weapon is the real scene, with the right depth.\n"
                "  It costs more: more work for the graphics card and the processor, and more video memory.\n"
-               "  Small things like shadows or leaves can differ a little between the two eyes there.\n"
                "The sharp area is the same with both. If the game gets less smooth with 4 views, go back to 3 or make\n"
                "the sharp area smaller. After a change wait 10 to 15 seconds.");
 
