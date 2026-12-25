@@ -83,7 +83,9 @@ public:
     std::array<std::atomic<uint32_t>, 2> m_ui_cap_fin{};
     // [0] / [1] the eyes; [2] [MONO UI] the shared wide view (multipass quad view with the shared periphery)
     static constexpr int UI_CAPTURE_CENTRE = 2;
-    std::array<UiCapture, 3> m_ui_capture{};
+    // [FOUR VIEWS fix185 25.12.2026] four views: [2] the left eye's wide view, [3] the right eye's
+    static constexpr int UI_CAPTURE_WIDE_RIGHT = 3;
+    std::array<UiCapture, 4> m_ui_capture{};
     // [MONO UI] the GUI copies of `index` (0 / 1 eyes, 2 shared wide view) from the same engine frame, or false
     bool ui_capture_pair(int index, ID3D12Resource*& hudless, ID3D12Resource*& final_tex, void*& scene_layer);
     float get_ui_distance() const;
@@ -276,6 +278,21 @@ public:
 
     // [MONO PERIPHERY] pass / eye number of the shared wide view (0 = left, 1 = right)
     static constexpr int32_t CENTER_EYE = 2;
+
+    // [FOUR VIEWS fix185 25.12.2026] The tri-view's other mode (option "Four views"): a wide view per eye, four scene layers.
+    // Each eye's wide view is drawn from that eye's own place, so nothing has to be reprojected and nothing is missing
+    // beside a near thing. Both have the frustum of the shared wide view (the one holding both eyes' frusta), and an eye
+    // shows its part of it: the engine works some lights out once per frame, with the first view it draws (tests of
+    // 18.11.2026, [LIGHTS fix85]), and the game lays its item names and markers out with the main camera's frustum. With
+    // each eye's own, lopsided frustum the one eye had what belonged to the other's.
+    bool is_four_views() const {
+        return is_stereo_fovea() && !quadview::State::get().mono_periphery();
+    }
+
+    // the views run (three or four of them): the wide views have the frustum of both eyes, game logic gets the head's view
+    bool is_wide_union() const {
+        return is_stereo_fovea() && quadview::State::get().engaged();
+    }
 
     // number of camera clones the current technique needs (CameraDuplicator)
     uint32_t wanted_camera_clones() const {
@@ -1028,6 +1045,8 @@ public:
     }
 
     bool is_quadview_inset_layer(void* scene_layer) const; // [QUADVIEW] scene layer of the cloned (inset) camera
+    // [FOUR VIEWS fix185] ... or of the right eye's wide view: every view but the main camera's
+    bool is_quadview_clone_layer(void* scene_layer) const;
 
 private:
     Vector4f get_position_unsafe(uint32_t index) const;
@@ -1343,6 +1362,7 @@ private:
         std::array<sdk::intrusive_ptr<sdk::renderer::Texture>, 2> native_res_copies{}; // used with TemporalUpscaler disabled
         std::array<uint32_t, 2> allocated_size{};
         uint32_t pass{0}; // eye of the scene layer being updated; [MONO PERIPHERY] CENTER_EYE for the shared wide view
+        bool wide{false}; // [FOUR VIEWS fix185] ... and it is that eye's wide view (the frustum of both eyes)
     } m_multipass{};
 
     // [PROBE FIX 27.10.2026] the scene layer each clone rendered into (by clone index) and whether we switched it off

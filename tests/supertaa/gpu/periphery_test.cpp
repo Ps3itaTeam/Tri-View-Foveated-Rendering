@@ -230,6 +230,7 @@ struct EyeK {
     float anchor_ext[16][4];
     float post2[4];
     float ui_jit[4]; // [MENUS fix81]
+    float crop[4];   // [FOUR VIEWS fix185] (only in the texts with PER_CROP)
 };
 
 static ComPtr<ID3D12Resource> make_buffer(UINT64 bytes, D3D12_HEAP_TYPE heap, D3D12_RESOURCE_STATES state, bool uav) {
@@ -277,6 +278,32 @@ static bool g_marked_direct = false;
 // pass wrote. The harness's eye image is float, so the stored pixel is the composite itself and the image should be the
 // full chain's but for the last float digit (in the game the stored pixel has 10 bits).
 static bool g_marked_over = false;
+// [FOUR VIEWS fix185] the texts with PER_CROP: the part of the periphery image the eye shows (left, top, width, height; width 0: all)
+static float g_crop[4]{};
+
+// [FOUR VIEWS fix185] D3DCompile of the eye pass's text, each set of macros once per run (a text takes FXC up to a minute)
+static HRESULT compile_once(const std::string& hlsl, const D3D_SHADER_MACRO* macros, const char* entry, ID3DBlob** code, ID3DBlob** errors) {
+    static std::map<std::string, ComPtr<ID3DBlob>> made{};
+    std::string key = entry;
+
+    for (const auto* m = macros; m->Name != nullptr; ++m) {
+        key += std::string{" "} + m->Name + "=" + m->Definition;
+    }
+
+    auto& blob = made[key];
+
+    if (blob == nullptr) {
+        const HRESULT hr = D3DCompile(hlsl.data(), hlsl.size(), "EyeCompose", macros, nullptr, entry, "cs_5_0", 0, 0, &blob, errors);
+
+        if (FAILED(hr)) {
+            return hr;
+        }
+    }
+
+    *code = blob.Get();
+    blob->AddRef();
+    return S_OK;
+}
 
 static int run_eye_shader(const std::string& hlsl, ID3D12Resource* periphery, UINT out_w, UINT out_h, UINT tile, const std::string& path, int ui = 0) {
     constexpr auto UAV = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
@@ -296,9 +323,21 @@ static int run_eye_shader(const std::string& hlsl, ID3D12Resource* periphery, UI
     const char* const third = ui_loop ? "UI_LOOP" : ui_split ? "UI_NEVER" : nullptr;
     const D3D_SHADER_MACRO macros[]{{"TSX", t.c_str()}, {"TSY", t.c_str()}, {tile_bits ? "TILE_BITS" : nullptr, tile_bits ? "1" : nullptr},
         {third, third != nullptr ? "1" : nullptr}, {ui_split2 ? "UI_UNMARKED" : nullptr, ui_split2 ? "1" : nullptr}, {nullptr, nullptr}};
+    const bool crop = g_crop[2] > 0.0f;
+    std::vector<D3D_SHADER_MACRO> first{};
+
+    for (const auto* m = macros; m->Name != nullptr; ++m) {
+        first.push_back(*m);
+    }
+
+    if (crop) {
+        first.push_back({"PER_CROP", "1"});
+    }
+
+    first.push_back({nullptr, nullptr});
     ComPtr<ID3DBlob> code, errors;
 
-    if (FAILED(D3DCompile(hlsl.data(), hlsl.size(), "EyeCompose", macros, nullptr, "main", "cs_5_0", 0, 0, &code, &errors))) {
+    if (FAILED(compile_once(hlsl, first.data(), "main", &code, &errors))) {
         std::printf("eye pass shader (groups of %u): not compiled: %s\n", tile, errors ? (const char*)errors->GetBufferPointer() : "?");
         return 1;
     }
@@ -308,10 +347,11 @@ static int run_eye_shader(const std::string& hlsl, ID3D12Resource* periphery, UI
         ComPtr<ID3D12ShaderReflection> refl;
         D3D12_SHADER_BUFFER_DESC bd{};
         ID3D12ShaderReflectionConstantBuffer* cb = nullptr;
+        const size_t block = crop ? sizeof(EyeK) : offsetof(EyeK, crop);
 
         if (FAILED(D3DReflect(code->GetBufferPointer(), code->GetBufferSize(), IID_PPV_ARGS(&refl))) ||
-            (cb = refl->GetConstantBufferByName("Params")) == nullptr || FAILED(cb->GetDesc(&bd)) || bd.Size != sizeof(EyeK)) {
-            std::printf("eye pass shader: the constant block is %u bytes, the test's %u\n", bd.Size, (unsigned)sizeof(EyeK));
+            (cb = refl->GetConstantBufferByName("Params")) == nullptr || FAILED(cb->GetDesc(&bd)) || bd.Size != block) {
+            std::printf("eye pass shader: the constant block is %u bytes, the test's %u\n", bd.Size, (unsigned)block);
             return 1;
         }
 
@@ -405,10 +445,14 @@ static int run_eye_shader(const std::string& hlsl, ID3D12Resource* periphery, UI
             marked.push_back({"MARKED_OVER", "1"});
         }
 
+        if (crop) {
+            marked.push_back({"PER_CROP", "1"});
+        }
+
         marked.push_back({nullptr, nullptr});
         ComPtr<ID3DBlob> mcode;
 
-        if (FAILED(D3DCompile(hlsl.data(), hlsl.size(), "EyeCompose", marked.data(), nullptr, "main", "cs_5_0", 0, 0, &mcode, &errors))) {
+        if (FAILED(compile_once(hlsl, marked.data(), "main", &mcode, &errors))) {
             std::printf("eye pass shader, marked tiles' text: not compiled: %s\n", errors ? (const char*)errors->GetBufferPointer() : "?");
             return 1;
         }
@@ -436,6 +480,14 @@ static int run_eye_shader(const std::string& hlsl, ID3D12Resource* periphery, UI
     k.out_h = out_h;
     k.per_w = (uint32_t)pdesc.Width;
     k.per_h = pdesc.Height;
+
+    if (crop) {
+        k.crop[0] = g_crop[0];
+        k.crop[1] = g_crop[1];
+        k.crop[2] = g_crop[2] / (float)out_w;
+        k.crop[3] = g_crop[3] / (float)out_h;
+    }
+
     k.flags = 8192u; // the periphery's taps from shared memory (where they fit), nothing else: no fovea, interface, post pass
     k.feather = 1.0f;
     k.rate = 0.2f;
@@ -571,7 +623,7 @@ static int run_eye_shader(const std::string& hlsl, ID3D12Resource* periphery, UI
 
         const D3D_SHADER_MACRO tile_entry[]{{"TILE_PASS_ENTRY", "1"}, {nullptr, nullptr}};
 
-        if (FAILED(D3DCompile(hlsl.data(), hlsl.size(), "EyeCompose", tile_entry, nullptr, "ui_tiles", "cs_5_0", 0, 0, &tcode, &errors))) {
+        if (FAILED(compile_once(hlsl, tile_entry, "ui_tiles", &tcode, &errors))) {
             std::printf("eye pass shader: tile pass not compiled: %s\n", errors ? (const char*)errors->GetBufferPointer() : "?");
             return 1;
         }
@@ -717,6 +769,132 @@ static int run_eye_shader(const std::string& hlsl, ID3D12Resource* periphery, UI
     run_list();
     download(out.Get(), UAV, path, 16);
     return 0;
+}
+
+// [FOUR VIEWS fix185 25.12.2026] The eye pass on a part of a larger periphery image (PER_CROP):
+//   periphery_test.exe crop <eye pass shader text>
+// 1. the part at whole texels, the image around it holding its edge texels: the picture must be the one the same part
+//    gives as an image of its own (without PER_CROP), without and with the interface, for both group sizes and both of
+//    the chain's marked tiles' ways; 2. a ramp and the part at a fraction of a texel: every pixel must hold its place.
+static std::vector<float> read_floats(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    const std::string raw((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    std::vector<float> v(raw.size() / 4);
+    std::memcpy(v.data(), raw.data(), v.size() * 4);
+    return v;
+}
+
+static int run_crop(const std::string& hlsl) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    constexpr auto UAV = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    const UINT pw = 188, ph = 132; // the eye's part
+    const UINT left = 61, right = 9;
+    int bad = 0;
+
+    for (const UINT tile : {16u, 32u}) {
+        // (groups of 32 x 32 take at most 12 texels per 34 pixels: a larger eye image)
+        const UINT ow = tile == 16 ? 346 : 560;
+        const UINT oh = tile == 16 ? 242 : 396;
+        std::vector<float> own((size_t)pw * ph * 4);
+        std::vector<float> whole((size_t)(left + pw + right) * ph * 4);
+
+        for (UINT y = 0; y < ph; ++y) {
+            for (UINT x = 0; x < pw; ++x) {
+                float* t = own.data() + ((size_t)y * pw + x) * 4;
+                t[0] = 0.5f + 0.4f * std::sin((float)(x * 7 + y * 3) * 0.7f);
+                t[1] = (float)((x * 31 + y * 17) % 23) / 23.0f;
+                t[2] = 0.3f + 0.3f * std::cos((float)x * 0.11f) * std::sin((float)y * 0.19f);
+                t[3] = 1.0f;
+            }
+
+            for (UINT x = 0; x < left + pw + right; ++x) {
+                const UINT sx = (UINT)std::clamp((int)x - (int)left, 0, (int)pw - 1);
+                std::memcpy(whole.data() + ((size_t)y * (left + pw + right) + x) * 4, own.data() + ((size_t)y * pw + sx) * 4, 16);
+            }
+        }
+
+        auto a = make_tex(pw, ph, DXGI_FORMAT_R32G32B32A32_FLOAT, UAV, true);
+        auto b = make_tex(left + pw + right, ph, DXGI_FORMAT_R32G32B32A32_FLOAT, UAV, true);
+        upload(a.Get(), UAV, own.data(), 16);
+        upload(b.Get(), UAV, whole.data(), 16);
+
+        for (const int way : {0, 1, 2}) { // no interface; with it, the marked tiles made again; ... over the stored pixels
+            g_eye_tile_pass = way == 0 ? 0 : 4;
+            g_marked_ui_test = way == 0 ? 0 : 2;
+            g_marked_over = way == 2;
+            std::fill(std::begin(g_crop), std::end(g_crop), 0.0f);
+
+            if (run_eye_shader(hlsl, a.Get(), ow, oh, tile, "crop_a.bin", way == 0 ? 0 : 2) != 0) {
+                return 1;
+            }
+
+            g_crop[0] = (float)left;
+            g_crop[2] = (float)pw;
+            g_crop[3] = (float)ph;
+
+            if (run_eye_shader(hlsl, b.Get(), ow, oh, tile, "crop_b.bin", way == 0 ? 0 : 2) != 0) {
+                return 1;
+            }
+
+            const auto va = read_floats("crop_a.bin");
+            const auto vb = read_floats("crop_b.bin");
+            float most = va.size() == vb.size() && !va.empty() ? 0.0f : 9.0f;
+            float range = 0.0f;
+
+            for (size_t i = 0; i < (std::min)(va.size(), vb.size()); ++i) {
+                most = (std::max)(most, std::abs(va[i] - vb[i]));
+                range = (std::max)(range, va[i]);
+            }
+
+            const bool ok = most < 0.0005f && range > 0.5f;
+            bad += ok ? 0 : 1;
+            std::printf("groups of %u, %s: the largest difference %.7f (brightest %.3f) %s\n", tile,
+                way == 0 ? "no interface" : way == 1 ? "interface, tiles made again" : "interface over the stored pixels", most, range, ok ? "ok" : "WRONG");
+        }
+
+        // 2. the ramp
+        g_eye_tile_pass = 0;
+        g_marked_ui_test = 0;
+        g_marked_over = false;
+        const UINT ww = left + pw + right;
+
+        for (UINT y = 0; y < ph; ++y) {
+            for (UINT x = 0; x < ww; ++x) {
+                float* t = whole.data() + ((size_t)y * ww + x) * 4;
+                t[0] = ((float)x + 0.5f) / (float)ww;
+                t[1] = ((float)y + 0.5f) / (float)ph;
+                t[2] = 0.0f;
+                t[3] = 1.0f;
+            }
+        }
+
+        upload(b.Get(), UAV, whole.data(), 16);
+        g_crop[0] = 60.37f;
+        g_crop[1] = 2.81f;
+        g_crop[2] = 187.64f;
+        g_crop[3] = 126.2f;
+
+        if (run_eye_shader(hlsl, b.Get(), ow, oh, tile, "crop_c.bin", 0) != 0) {
+            return 1;
+        }
+
+        const auto v = read_floats("crop_c.bin");
+        float most = v.size() == (size_t)ow * oh * 4 ? 0.0f : 9.0f;
+
+        for (UINT y = 0; y < oh && most < 9.0f; ++y) {
+            for (UINT x = 0; x < ow; ++x) {
+                const float ex = (g_crop[0] + ((float)x + 0.5f) * g_crop[2] / (float)ow) / (float)ww;
+                const float ey = (g_crop[1] + ((float)y + 0.5f) * g_crop[3] / (float)oh) / (float)ph;
+                most = (std::max)(most, (std::max)(std::abs(v[((size_t)y * ow + x) * 4] - ex) * (float)ww, std::abs(v[((size_t)y * ow + x) * 4 + 1] - ey) * (float)ph));
+            }
+        }
+
+        bad += most < 0.01f ? 0 : 1;
+        std::printf("groups of %u, a ramp and a part at fractions of a texel: at most %.5f texels from its place %s\n", tile, most, most < 0.01f ? "ok" : "WRONG");
+    }
+
+    std::printf(bad == 0 ? "crop: all ok\n" : "crop: %d WRONG\n", bad);
+    return bad == 0 ? 0 : 1;
 }
 
 // the wide view of the test: distance (m) of what pixel (x, y) of the grid shows
@@ -1382,6 +1560,11 @@ int main(int argc, char** argv) {
 
     if (dir == "seq") {
         return run_seq(argv[2]);
+    }
+
+    if (dir == "crop" && argc > 2) { // [FOUR VIEWS fix185]
+        std::ifstream f(argv[2], std::ios::binary);
+        return run_crop(std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>()));
     }
 
     if (dir == "uiclean") {

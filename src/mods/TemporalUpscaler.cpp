@@ -1388,6 +1388,7 @@ void TemporalUpscaler::on_scene_layer_update(sdk::renderer::layer::Scene* layer,
     uint32_t vr_index = 0;
 
     if (is_vr_multipass) {
+        // ([FOUR VIEWS fix185] four views: [0] / [1] the two wide views, [2] / [3] the fovea views: the eye either way)
         if (qv_on && m_qv_mono) {
             vr_index = state_index == 0 ? 0u : (uint32_t)(state_index - 1); // the eye of a fovea view; the wide view uses slot 0
         } else {
@@ -1414,7 +1415,8 @@ void TemporalUpscaler::on_scene_layer_update(sdk::renderer::layer::Scene* layer,
     // [PERIPHERY SUPER fix80 17.11.2026] the shared wide view under the supersampling TAA: the same sequence, as long as its
     // history asks for (2 x 2 history texels per pixel of the wide view: 32 frames), counted per view as before
     // (m_super_wide_now: its history's texels per pixel as the last present saw the settings, 0 = the light TAA)
-    const uint32_t super_wide = qv_on && m_qv_mono && state_index == 0 && m_is_d3d12 ? m_super_wide_now.load(std::memory_order_relaxed) : 0u;
+    // ([FOUR VIEWS fix185] with four views each eye's own wide view)
+    const uint32_t super_wide = qv_on && !qv_inset_layer && m_is_d3d12 ? m_super_wide_now.load(std::memory_order_relaxed) : 0u;
     const bool super_wide_layer = super_wide != 0;
     // [FSR MODEL 09.11.2026] the fovea's width in FSR 4's output (larger with another network)
     const auto phase = super_layer ? quadview::jitter_phase_count(m_qv_layout.render_w, m_qv_layout.inset_w * super_scale)
@@ -1446,7 +1448,9 @@ void TemporalUpscaler::on_scene_layer_update(sdk::renderer::layer::Scene* layer,
     const auto scope_freeze = VR::get()->is_pose_freeze();
 
     if (m_jitter && !scope_freeze && (qv_on || plain_aa)) {
-        if ((fsr_layer && fsr_frame_index) || super_layer) {
+        // [FOUR VIEWS fix185] ... and the two wide views of four views the same one too: what the jitter leaves of a thin thing is
+        // then the same in both eyes
+        if ((fsr_layer && fsr_frame_index) || super_layer || (qv_on && !m_qv_mono && !qv_inset_layer)) {
             // [FSR DIRECT 06.11.2026] both foveas in one pass need the same jitter in both views: the index from the engine's
             // render frame (the same for every view of a frame), not a count per view
             m_jitter_indices[evaluate_index] = (uint32_t)vr->get_game_frame_count();
@@ -1485,10 +1489,13 @@ void TemporalUpscaler::on_scene_layer_update(sdk::renderer::layer::Scene* layer,
         // [UI MOTION fix125 22.11.2026] the view's matrices without jitter, of this frame and of the frame before (what the
         // engine's motion vectors are made of: the old ones below get this frame's jitter like the new ones), kept under
         // the frame's number for the interface's own motion (ui_motion_blocks)
-        if (i == 0 && qv_on && m_qv_mono && state_index >= 0 && state_index <= 2) {
+        // ([FOUR VIEWS fix185] four views: under the same numbers, the right eye's wide view last)
+        if (i == 0 && qv_on && state_index >= 0 && state_index <= (m_qv_mono ? 2 : 3)) {
+            static constexpr size_t FOUR[]{0, UI_VIEW_WIDE_RIGHT, 1, 2};
+            const size_t view = m_qv_mono ? (size_t)state_index : FOUR[state_index];
             const auto key = (int64_t)(uint32_t)vr->get_update_frame_count();
             std::scoped_lock _{m_jitter_frame_mtx};
-            auto& k = m_ui_views_by_frame[state_index][(size_t)key % std::size(m_ui_views_by_frame[0])];
+            auto& k = m_ui_views_by_frame[view][(size_t)key % std::size(m_ui_views_by_frame[0])];
             k.frame = key;
             std::memcpy(k.proj, &scene_info->projection_matrix[0][0], sizeof(k.proj));
             std::memcpy(k.view, &scene_info->view_matrix[0][0], sizeof(k.view));
@@ -2376,10 +2383,12 @@ bool TemporalUpscaler::init_quadview_features(uint32_t out_w, uint32_t out_h, ui
 
     // [MONO PERIPHERY 27.10.2026] the shared wide view covers both eyes' frusta, so the render target (one size for all
     // views) is wider by that factor at the same pixel density
-    const bool mono = VR::get()->is_hmd_active() && VR::get()->is_mono_periphery();
+    // [FOUR VIEWS fix185 25.12.2026] four views: the same for the two eyes' own wide views (VR::is_four_views), so the layout,
+    // the sharp area and its density are those of three views
+    const bool mono = VR::get()->is_mono_periphery();
     float wide_x_factor = 1.0f;
 
-    if (mono) {
+    if (VR::get()->is_hmd_active()) {
         VR::get()->publish_frusta();
         const auto fr = qv.frusta();
 
@@ -2405,7 +2414,7 @@ bool TemporalUpscaler::init_quadview_features(uint32_t out_w, uint32_t out_h, ui
     // the values every tested configuration had (both foveas in one pass, the layout's own network, no supersampling):
     // the layout as computed, moved to the nearest one with a gap of whole pixels between the foveas ([ONE PASS FIT
     // 06.11.2026], quadview::fit_atlas), and the fovea views' jitter as below (m_qv_fovea_own).
-    if (mono) {
+    {
 #if !REVR_RELEASE // [RELEASE SWITCH fix141] for the log only
         const auto before = layout;
 #endif
@@ -2419,21 +2428,14 @@ bool TemporalUpscaler::init_quadview_features(uint32_t out_w, uint32_t out_h, ui
     fsr_direct_release();
     m_qv_fovea_own = true;
 
-    // With a wide view per eye (the comparison) the fovea had an instance of the plugin: its rectangle sized for the
-    // plugin's quality step where the ratio is within 4 % of one, so that its view renders at the render size.
-    if (quadview::QualityRatio fovea_q{}; !mono && quadview::snap_quality(layout.fovea_ratio, 0.04f, fovea_q)) {
-        quadview::fit_fovea(layout, fovea_q);
-    } else {
-        layout.fovea_quality = quadview::quality_for_ratio(layout.fovea_ratio).quality;
-    }
+    layout.fovea_quality = quadview::quality_for_ratio(layout.fovea_ratio).quality;
 
     layout.wide_quality = quadview::PluginQuality::Native;
 
     // (the fovea views' jitter when the mod's TAA runs without its supersampling. Shared periphery: what FSR 4 by the mod
-    // left, the sequence length from the layout and the index the engine's frame when both foveas had fitted in one pass.
-    // A wide view per eye: the length for the fovea's own scale, counted per view, as the plugin's instance gave it.)
-    m_qv_fovea_frame_jitter = mono && quadview::fsr_atlas(layout).valid;
-    m_qv_fovea_jitter_w = mono ? (std::max)(layout.inset_w, layout.render_w) : 0u;
+    // left, the sequence length from the layout and the index the engine's frame when both foveas had fitted in one pass.)
+    m_qv_fovea_frame_jitter = quadview::fsr_atlas(layout).valid;
+    m_qv_fovea_jitter_w = (std::max)(layout.inset_w, layout.render_w);
     REVR_LOG(spdlog::info("[TemporalUpscaler] tri-view: no upscaler set up for the fovea (the mod's anti-aliasing), jitter index {}",
         m_qv_fovea_frame_jitter ? "the engine's frame" : "counted per view"));
 
@@ -2442,8 +2444,20 @@ bool TemporalUpscaler::init_quadview_features(uint32_t out_w, uint32_t out_h, ui
 
     // ([PERIPHERY SUPER fix80] what anti-aliases the periphery as the settings ask now; it can change without a set-up)
     // ([CALM fix100 20.11.2026] 3 = the calm light TAA: the light TAA's pass, nothing to set up here)
-    const bool periphery_calm = mono && m_is_d3d12 && settings.periphery_aa == 3;
-    const int periphery_aa = mono && m_is_d3d12 && !periphery_calm ? std::clamp(settings.periphery_aa, 0, 2) : 0;
+    const bool periphery_calm = m_is_d3d12 && settings.periphery_aa == 3;
+    const int periphery_aa = m_is_d3d12 && !periphery_calm ? std::clamp(settings.periphery_aa, 0, 2) : 0;
+
+    // [FOUR VIEWS fix185] The eye pass is the only one that shows a part of a wide view: without it three views (their
+    // separate passes), from the next set-up on.
+    m_eye_compose.set_crop(!mono);
+
+    if (!mono && m_is_d3d12 && !m_eye_compose.ready(g_framework->get_d3d12_hook()->get_device())) {
+        REVR_LOG(spdlog::error("[TemporalUpscaler] four views: the eye pass could not be made ({}), three views instead", m_eye_compose.last_error()));
+        qv.no_four_views();
+        set_qv_status("four views could not be set up, three views instead");
+        return false;
+    }
+
     REVR_LOG(spdlog::info("[TemporalUpscaler] tri-view: eye {}x{}, fovea {}x{}, render {}x{} (x{} views{}), periphery {} + spatial x{:.2f}, "
                  "fovea x{:.2f} (the mod's anti-aliasing, no upscaler plugin)",
         out_w, out_h, layout.inset_w, layout.inset_h, layout.render_w, layout.render_h, mono ? 3 : 4,
@@ -2489,13 +2503,14 @@ bool TemporalUpscaler::init_quadview_features(uint32_t out_w, uint32_t out_h, ui
     // the pass tries again on its first frame, and the light TAA runs where it cannot.
     m_super_wide_failed = false;
     m_qv_calm_failed = false; // [CALM fix100]
-    m_super_taa_wide.set_slots(1);
+    m_super_taa_wide.set_slots(mono ? 1 : 2); // ([FOUR VIEWS fix185] a wide view per eye)
 
     if (periphery_aa > 0) {
         auto* device = g_framework->get_d3d12_hook()->get_device();
         // (the image of twice the size only where the eye pass can take a periphery that dense, see quadview::periphery_2x_fits)
         const bool fits_2x = quadview::periphery_2x_fits(layout);
-        const uint32_t ss = periphery_aa == 2 && fits_2x && m_mono_periphery.ss_ready(device) ? 2u : 1u;
+        // ([FOUR VIEWS fix185] no reprojection with four views: nothing to be made for it)
+        const uint32_t ss = periphery_aa == 2 && fits_2x && (!mono || m_mono_periphery.ss_ready(device)) ? 2u : 1u;
 
         if (periphery_aa == 2 && ss != 2) {
             REVR_LOG(spdlog::warn("[TemporalUpscaler] tri-view: {}, the supersampling TAA writes the periphery at the wide view's size",
@@ -2518,15 +2533,22 @@ bool TemporalUpscaler::init_quadview_features(uint32_t out_w, uint32_t out_h, ui
     // [GUARD fix101 20.11.2026] everything the GPU guard's steps switch to, made now: the light TAA's passes and histories,
     // the calm variant's second history, the supersampling TAA's image of the wide view's size and each eye's periphery
     // of that size. (The eye pass and the reprojection for it are their first passes, made on their first frame.)
-    if (mono && m_is_d3d12 && settings.guard_warm) {
+    if (m_is_d3d12 && settings.guard_warm) {
         auto* device = g_framework->get_d3d12_hook()->get_device();
         constexpr auto F16 = DXGI_FORMAT_R16G16B16A16_FLOAT;
         bool ok = m_light_taa.prepare(device) && ensure_qv_taa(device, layout.render_w, layout.render_h);
         ok = ensure_uav_image(device, m_qv_calm_aux[0], layout.render_w, layout.render_h, F16, L"RE4VR shared wide view, calm TAA statistics 0") && ok;
         ok = ensure_uav_image(device, m_qv_calm_aux[1], layout.render_w, layout.render_h, F16, L"RE4VR shared wide view, calm TAA statistics 1") && ok;
         ok = ensure_uav_image(device, m_qv_wide_super[0], layout.render_w, layout.render_h, F16, L"RE4VR shared wide view, supersampling TAA") && ok;
-        ok = ensure_uav_image(device, m_qv_mono_eye_wide[0], layout.eye_wide_w, layout.eye_wide_h, F16, L"RE4VR mono periphery left") && ok;
-        ok = ensure_uav_image(device, m_qv_mono_eye_wide[1], layout.eye_wide_w, layout.eye_wide_h, F16, L"RE4VR mono periphery right") && ok;
+
+        if (mono) {
+            ok = ensure_uav_image(device, m_qv_mono_eye_wide[0], layout.eye_wide_w, layout.eye_wide_h, F16, L"RE4VR mono periphery left") && ok;
+            ok = ensure_uav_image(device, m_qv_mono_eye_wide[1], layout.eye_wide_w, layout.eye_wide_h, F16, L"RE4VR mono periphery right") && ok;
+        } else { // [FOUR VIEWS fix185] the right eye's own wide view
+            ok = ensure_uav_image(device, m_qv_calm_aux[2], layout.render_w, layout.render_h, F16, L"RE4VR right wide view, calm TAA statistics 0") && ok;
+            ok = ensure_uav_image(device, m_qv_calm_aux[3], layout.render_w, layout.render_h, F16, L"RE4VR right wide view, calm TAA statistics 1") && ok;
+            ok = ensure_uav_image(device, m_qv_wide_super[2], layout.render_w, layout.render_h, F16, L"RE4VR right wide view, supersampling TAA") && ok;
+        }
 
         if (!ok) {
             REVR_LOG(spdlog::warn("[TemporalUpscaler] tri-view: not everything for the GPU guard's steps could be made ahead (made on its first use)"));
@@ -2595,8 +2617,8 @@ void TemporalUpscaler::release_quadview_features() {
     // [PERIPHERY SUPER fix80 17.11.2026] the periphery's instance and its images
     m_super_taa_wide.reset();
     m_super_wide_failed = false;
-    m_qv_wide_staa_frame = -10;
-    m_qv_wide_staa_ss = 0;
+    m_qv_wide_staa_frame = {-10, -10};
+    m_qv_wide_staa_ss = {0, 0};
     m_periphery_ss = 1;
     m_periphery_linear = false;
     m_periphery_running.store(0, std::memory_order_relaxed);
@@ -2649,6 +2671,8 @@ void TemporalUpscaler::release_quadview_features() {
     m_stable_depth_frame = -10;
     m_stable_depth_failed = false;
     m_ui_steady.reset(); // [MENUS fix86]
+    m_ui_steady_r.reset(); // [FOUR VIEWS fix185]
+    m_ui_steady_r_frame = -10;
     m_ui_motion.reset(); // [UI MOTION fix125]
     m_ui_steady_frame = -10;
     m_ui_steady_failed = false;
@@ -2658,10 +2682,11 @@ void TemporalUpscaler::release_quadview_features() {
     m_mono_ui.reset();
     m_eye_compose.reset();
     m_gui_map.reset();
+    m_gui_map_r.reset(); // [FOUR VIEWS fix185]
     m_eye_compose_logged = false;
     m_qv_mirror_src = nullptr;
-    m_qv_wide_clean.Reset();
-    m_qv_wide_clean_psr = false;
+    m_qv_wide_clean = {};
+    m_qv_wide_clean_psr = {false, false};
 
     for (auto& t : m_qv_ui_out) {
         t.Reset();
@@ -3185,7 +3210,7 @@ bool TemporalUpscaler::evaluate_quadview(d3d12::CommandContext& copier, ID3D12Re
         m_super_scale_now.store(qs.fovea_mode == quadview::FoveaMode::TAA && qs.fovea_super && !m_super_taa_failed ? (qs.super_taa.scale >= 2 ? 2u : 1u) : 0u,
             std::memory_order_relaxed);
         // [PERIPHERY SUPER fix80 17.11.2026] ... and is it the shared wide view's (its history: 2 x 2 texels per pixel)
-        m_super_wide_now.store(m_qv_mono && qs.periphery_aa > 0 && !m_super_wide_failed ? 2u : 0u, std::memory_order_relaxed);
+        m_super_wide_now.store(qs.periphery_aa > 0 && !m_super_wide_failed ? 2u : 0u, std::memory_order_relaxed);
     }
 
     // ---- debug dump of this frame? ----------------------------------------------------------------
@@ -3302,30 +3327,8 @@ bool TemporalUpscaler::evaluate_quadview(d3d12::CommandContext& copier, ID3D12Re
         // [MONO PERIPHERY 27.10.2026] one wide view for both eyes, reprojected
         ok = evaluate_quadview_mono(copier, backbuffer, frame, dump, df);
     } else {
-        // [STEREO FOVEA 27.10.2026] a wide view per eye (comparison): [0]/[2] = wide/fovea of the left eye, [1]/[3] of the right
-        // [ONE SUBMIT 04.11.2026] as in evaluate_quadview_mono: the left eye's plugin call only records when the right one follows
-        const auto qs = qv.settings();
-        const auto& right_inset = m_eye_states[3];
-        const auto has = [](const sdk::intrusive_ptr<sdk::renderer::Texture>& t) {
-            return t != nullptr && t->get_d3d12_resource_container() != nullptr && t->get_d3d12_resource_container()->get_native_resource() != nullptr;
-        };
-        const bool right_plugin = qs.fovea_mode == quadview::FoveaMode::Upscaler && qs.debug_view != 1 && right_inset.scene_layer != nullptr &&
-                                  right_inset.color != nullptr && has(right_inset.color_copy) && has(right_inset.depth_copy) &&
-                                  has(right_inset.motion_vectors_copy);
-
-        for (int32_t eye = 0; eye < 2; ++eye) {
-            QvEval ev{};
-            ev.plugin_execute = eye == 1 || !right_plugin;
-            ev.eye = eye;
-            ev.slot = (uint32_t)eye;
-            ev.wide_state = (uint32_t)eye;
-            ev.inset_state = 2u + (uint32_t)eye;
-            ev.wide_id = get_evaluate_id((uint32_t)eye);
-            ev.fovea_id = get_qv_fovea_id((uint32_t)eye);
-            ev.to_backbuffer = eye == 0; // the desktop mirror shows the left eye
-            ev.dump_prefix = eye == 0 ? "L_" : "R_";
-            ok &= evaluate_quadview_eye(copier, backbuffer, frame, ev, dump, df);
-        }
+        // [FOUR VIEWS fix185 25.12.2026] a wide view per eye
+        ok = evaluate_quadview_four(copier, backbuffer, frame, dump, df);
     }
 
     // [GPU 29.10.2026] the desktop window shows the left eye; it can be left out (the flatscreen canvas reads it, then it stays)
@@ -3678,10 +3681,9 @@ ID3D12Resource* TemporalUpscaler::periphery_taa(ID3D12Device* device, ID3D12Grap
     m_periphery_ss = 1;
     m_periphery_linear = false;
 
-    if (slot == 0) {
-        if (ID3D12Resource* super = periphery_super_taa(device, cmd, color, motion, depth, settings, jitter_x, jitter_y)) {
-            return super;
-        }
+    // ([FOUR VIEWS fix185] four views: slot 0 / 1 the left / right eye's own wide view, both like the shared one)
+    if (ID3D12Resource* super = periphery_super_taa(device, cmd, slot, color, motion, depth, settings, jitter_x, jitter_y)) {
+        return super;
     }
 
     if (!ensure_qv_taa(device, (uint32_t)cd.Width, cd.Height)) {
@@ -3716,26 +3718,28 @@ ID3D12Resource* TemporalUpscaler::periphery_taa(ID3D12Device* device, ID3D12Grap
     // of the wide view's size, swapped with the history.
     bool calm = false;
 
-    if (slot == 0 && m_qv_mono && settings.periphery_aa == 3 && !m_qv_calm_failed) {
+    if (settings.periphery_aa == 3 && !m_qv_calm_failed) {
         bool made[2]{};
+        auto* const aux = m_qv_calm_aux.data() + (size_t)slot * 2;
 
-        if (ensure_uav_image(device, m_qv_calm_aux[0], (uint32_t)cd.Width, cd.Height, DXGI_FORMAT_R16G16B16A16_FLOAT,
+        if (ensure_uav_image(device, aux[0], (uint32_t)cd.Width, cd.Height, DXGI_FORMAT_R16G16B16A16_FLOAT,
                 L"RE4VR shared wide view, calm TAA statistics 0", &made[0]) &&
-            ensure_uav_image(device, m_qv_calm_aux[1], (uint32_t)cd.Width, cd.Height, DXGI_FORMAT_R16G16B16A16_FLOAT,
+            ensure_uav_image(device, aux[1], (uint32_t)cd.Width, cd.Height, DXGI_FORMAT_R16G16B16A16_FLOAT,
                 L"RE4VR shared wide view, calm TAA statistics 1", &made[1])) {
             calm = true;
             tp.calm = true;
             tp.feedback = quadview::Settings::CALM_FEEDBACK;
-            tp.aux_in = m_qv_calm_aux[cur].Get();
-            tp.aux_out = m_qv_calm_aux[cur ^ 1u].Get();
-            const bool goes_on = !tp.reset && !made[0] && !made[1] && m_qv_calm_frame + 1 == m_qv_frame;
+            tp.aux_in = aux[cur].Get();
+            tp.aux_out = aux[cur ^ 1u].Get();
+            const bool goes_on = !tp.reset && !made[0] && !made[1] && m_qv_calm_frame[slot] + 1 == m_qv_frame;
 
             if (!goes_on) {
                 // [GUARD fix101 20.11.2026] taking over from the supersampling TAA (the guard's step, or the menu): its image
                 // of the frame before is the history (display encoded like this pass's; of the wide view's size or twice
                 // that, read by its place), the statistics start from zero. Nothing starts again on the screen.
-                ID3D12Resource* const super_image = m_qv_wide_staa_frame + 1 == m_qv_frame && (m_qv_wide_staa_ss == 1 || m_qv_wide_staa_ss == 2)
-                                                        ? m_qv_wide_super[m_qv_wide_staa_ss - 1].Get() : nullptr;
+                const uint32_t super_ss = m_qv_wide_staa_ss[slot];
+                ID3D12Resource* const super_image = m_qv_wide_staa_frame[slot] + 1 == m_qv_frame && (super_ss == 1 || super_ss == 2)
+                                                        ? m_qv_wide_super[slot * 2 + super_ss - 1].Get() : nullptr;
                 tp.reset = super_image == nullptr;
 
                 if (super_image != nullptr) {
@@ -3764,7 +3768,7 @@ ID3D12Resource* TemporalUpscaler::periphery_taa(ID3D12Device* device, ID3D12Grap
     m_qv_taa_frame[slot] = m_qv_frame;
 
     if (calm) {
-        m_qv_calm_frame = m_qv_frame;
+        m_qv_calm_frame[slot] = m_qv_frame;
     }
 
     const bool light_linear = m_light_taa.color_is_linear();
@@ -3776,7 +3780,7 @@ ID3D12Resource* TemporalUpscaler::periphery_taa(ID3D12Device* device, ID3D12Grap
         warm.periphery_aa = 1;
         const uint32_t logged = m_periphery_logged;
         m_periphery_logged = 1u | (1u << 16); // (what this call would log: nothing is shown of it)
-        periphery_super_taa(device, cmd, color, motion, depth, warm, jitter_x, jitter_y);
+        periphery_super_taa(device, cmd, slot, color, motion, depth, warm, jitter_x, jitter_y);
         m_periphery_logged = logged;
         m_periphery_running.store(0u, std::memory_order_relaxed);
         m_periphery_ss = 1;
@@ -3801,7 +3805,8 @@ ID3D12Resource* TemporalUpscaler::periphery_taa(ID3D12Device* device, ID3D12Grap
 //     crawls less.
 // The settings are the fovea's (quadview::Settings::super_taa), the stability its own ([fix82] Settings::periphery_stability). Returns the image (resting in UNORDERED_ACCESS, display
 // encoded), or nullptr: the light TAA runs (m_periphery_why says why when it was asked for).
-ID3D12Resource* TemporalUpscaler::periphery_super_taa(ID3D12Device* device, ID3D12GraphicsCommandList* cmd, ID3D12Resource* color, ID3D12Resource* motion,
+// ([FOUR VIEWS fix185] slot: 0 the shared wide view or the left eye's own one, 1 the right eye's own one)
+ID3D12Resource* TemporalUpscaler::periphery_super_taa(ID3D12Device* device, ID3D12GraphicsCommandList* cmd, uint32_t slot, ID3D12Resource* color, ID3D12Resource* motion,
     ID3D12Resource* depth, const quadview::Settings& settings, float jitter_x, float jitter_y) {
     // ([CALM fix100 20.11.2026] 3 = the calm light TAA: not this pass, periphery_taa makes it)
     const bool calm_asked = settings.periphery_aa == 3;
@@ -3812,7 +3817,7 @@ ID3D12Resource* TemporalUpscaler::periphery_super_taa(ID3D12Device* device, ID3D
 
     if (asked == 0) {
         // (the light TAA was asked for)
-    } else if (!m_qv_mono) {
+    } else if (slot > 1 || (m_qv_mono && slot != 0)) {
         why = PW_NOT_SHARED;
     } else if (m_super_wide_failed || color == nullptr || motion == nullptr) {
         why = PW_FAILED;
@@ -3830,12 +3835,12 @@ ID3D12Resource* TemporalUpscaler::periphery_super_taa(ID3D12Device* device, ID3D
             if (ss == 2 && !quadview::periphery_2x_fits(m_qv_layout)) {
                 ss = 1;
                 why = PW_DENSE;
-            } else if (ss == 2 && !m_mono_periphery.ss_ready(device)) {
+            } else if (ss == 2 && m_qv_mono && !m_mono_periphery.ss_ready(device)) {
                 ss = 1;
                 why = PW_NO_2X;
             }
 
-            auto& target = m_qv_wide_super[ss - 1];
+            auto& target = m_qv_wide_super[slot * 2 + ss - 1];
 
             if (!ensure_uav_image(device, target, (uint32_t)cd.Width * ss, cd.Height * ss, DXGI_FORMAT_R16G16B16A16_FLOAT,
                     ss == 2 ? L"RE4VR shared wide view, supersampling TAA (twice the size)" : L"RE4VR shared wide view, supersampling TAA")) {
@@ -3869,7 +3874,7 @@ ID3D12Resource* TemporalUpscaler::periphery_super_taa(ID3D12Device* device, ID3D
                 sp.s.protect_spark = st.protect_spark;
                 sp.s.protect_memory = st.protect_memory;
                 sp.s.arrive = st.arrive;
-                sp.eye = 0;
+                sp.eye = slot;
                 // same convention the upscaler gets: pixels = mv * m_motion_scale -> UV = mv * m_motion_scale / render size
                 sp.mv_scale_x = m_motion_scale[0] / (float)(std::max)(m_qv_layout.render_w, 1u);
                 sp.mv_scale_y = m_motion_scale[1] / (float)(std::max)(m_qv_layout.render_h, 1u);
@@ -3879,7 +3884,7 @@ ID3D12Resource* TemporalUpscaler::periphery_super_taa(ID3D12Device* device, ID3D
                 // a frame without its pass (skipped, the light TAA meanwhile) or the other image before: start again
                 // ([GUARD fix101 20.11.2026] the image's size alone no longer starts the history again: it has the same size
                 // with both, see SuperTAA::ensure_images)
-                sp.reset = m_qv_wide_staa_frame + 1 != m_qv_frame;
+                sp.reset = m_qv_wide_staa_frame[slot] + 1 != m_qv_frame;
 
                 // distance from the depth value: rows 2 and 3 of the wide view's inverse projection (as the reprojection takes
                 // them). The engine stores the depth reversed relative to that projection.
@@ -3894,11 +3899,11 @@ ID3D12Resource* TemporalUpscaler::periphery_super_taa(ID3D12Device* device, ID3D
                                        std::isfinite(sp.depth_k[3]) && (std::abs(sp.depth_k[2]) + std::abs(sp.depth_k[3])) > 1e-9f;
                 }
 
-                scope_lens(0, m_scope_eval_frame, sp); // [SCOPE LENS fix160]
+                scope_lens(slot == 0 ? 0 : UI_VIEW_WIDE_RIGHT, m_scope_eval_frame, sp); // [SCOPE LENS fix160]
 
                 if (m_super_taa_wide.dispatch(device, cmd, color, motion, depth, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, target.Get(), sp)) {
-                    m_qv_wide_staa_frame = m_qv_frame;
-                    m_qv_wide_staa_ss = ss;
+                    m_qv_wide_staa_frame[slot] = m_qv_frame;
+                    m_qv_wide_staa_ss[slot] = ss;
                     m_periphery_ss = ss;
                     m_periphery_linear = false; // (display encoded, whatever the colour view decodes)
                     image = target.Get();
@@ -4757,6 +4762,7 @@ void TemporalUpscaler::scope_lens(size_t view, int64_t frame, d3d12::SuperTAA::P
 
     const uint32_t every = tracker.lens.valid ? 8 : 2;
 
+    // ([FOUR VIEWS fix185] view 3, the right eye's own wide view, is none of the two)
     if (l.valid && view >= 1 && m_scope_tick % every == 0 && (size_t)(1 + (m_scope_tick / every) % 2) == view) {
         l.measure_frame = frame;
     }
@@ -4915,8 +4921,9 @@ void TemporalUpscaler::scope_picture(size_t view, int64_t frame, d3d12::SuperTAA
 // "the panels" (the 2D interface in front of the game camera: one plane, one motion; the panel at the middle depth is
 // taken). An element without a frame before, or with numbers that make no sense, leaves its pixels to the scene's
 // motion vectors.
-std::array<d3d12::UiMotion::Block, 3> TemporalUpscaler::ui_motion_blocks(ID3D12Device* device, int32_t frame, bool want_report) {
-    std::array<d3d12::UiMotion::Block, 3> blocks{};
+// ([FOUR VIEWS fix185] four views: [3] is the right eye's own wide view)
+std::array<d3d12::UiMotion::Block, 4> TemporalUpscaler::ui_motion_blocks(ID3D12Device* device, int32_t frame, bool want_report) {
+    std::array<d3d12::UiMotion::Block, 4> blocks{};
     auto& qv = quadview::State::get();
     std::vector<quadview::GuiAnchor> now{};
     std::vector<quadview::GuiAnchor> before{};
@@ -4935,7 +4942,7 @@ std::array<d3d12::UiMotion::Block, 3> TemporalUpscaler::ui_motion_blocks(ID3D12D
     const float h = (float)(std::max)(m_qv_layout.render_h, 1u);
     std::string report{};
 
-    for (size_t view = 0; view < 3; ++view) {
+    for (size_t view = 0; view < (m_qv_mono ? 3u : 4u); ++view) {
         UiViewMatrices vm{};
 
         if (!ui_view_matrices(view, f, vm)) {
@@ -5142,7 +5149,7 @@ std::array<d3d12::UiMotion::Block, 3> TemporalUpscaler::ui_motion_blocks(ID3D12D
 
         if (want_report) {
             report += std::format(" | {}: {} elements with a frame before ({} without a plane), panels {} moving ({:+.2f},{:+.2f}) px at the middle{}, {} places of their own{}",
-                view == 0 ? "wide view" : (view == 1 ? "fovea L" : "fovea R"), with_before, no_plane, panels.size(), panel_mx, panel_my,
+                view == 0 ? "wide view" : (view == 1 ? "fovea L" : view == 2 ? "fovea R" : "wide view R"), with_before, no_plane, panels.size(), panel_mx, panel_my,
                 spread > 0.05f ? std::format(" (apart by up to {:.2f} px)", spread) : std::string{}, count,
                 (kept.size() > count ? std::format(" ({} more left to the panels)", kept.size() - count) : std::string{}) +
                     (behind > 0 ? std::format(" ({} behind the panels go with them)", behind) : std::string{}));
@@ -5328,14 +5335,14 @@ bool TemporalUpscaler::evaluate_quadview_mono(d3d12::CommandContext& copier, ID3
         // ([COPIES fix116] GPU test 58: the wide view goes to its anti-aliasing as the engine drew it; the same picture while
         // it holds no interface)
         if (!settings.test_ui_idle && clean_format != DXGI_FORMAT_UNKNOWN &&
-            ensure_uav_image(device, m_qv_wide_clean, (uint32_t)cd.Width, cd.Height, clean_format, L"RE4VR shared wide view without interface", &made)) {
-            auto* clean = m_qv_wide_clean.Get();
+            ensure_uav_image(device, m_qv_wide_clean[0], (uint32_t)cd.Width, cd.Height, clean_format, L"RE4VR shared wide view without interface", &made)) {
+            auto* clean = m_qv_wide_clean[0].Get();
 
             if (made) {
-                m_qv_wide_clean_psr = false; // [01.11.2026] a new image rests in UNORDERED_ACCESS
+                m_qv_wide_clean_psr[0] = false; // [01.11.2026] a new image rests in UNORDERED_ACCESS
             }
 
-            if (m_qv_wide_clean_psr) {
+            if (m_qv_wide_clean_psr[0]) {
                 D3D12_RESOURCE_BARRIER b{};
                 b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
                 b.Transition.pResource = clean;
@@ -5343,7 +5350,7 @@ bool TemporalUpscaler::evaluate_quadview_mono(d3d12::CommandContext& copier, ID3
                 b.Transition.StateBefore = ENGINE_STATE;
                 b.Transition.StateAfter = UAV;
                 cmd->ResourceBarrier(1, &b);
-                m_qv_wide_clean_psr = false;
+                m_qv_wide_clean_psr[0] = false;
             }
 
             if (m_ui_clean.dispatch(device, cmd, wide_color, ENGINE_STATE, centre_hud, centre_fin, clean, m_ui_curve.table(), false, true, clean_map,
@@ -5355,7 +5362,7 @@ bool TemporalUpscaler::evaluate_quadview_mono(d3d12::CommandContext& copier, ID3
                 b.Transition.StateBefore = UAV;
                 b.Transition.StateAfter = ENGINE_STATE;
                 cmd->ResourceBarrier(1, &b);
-                m_qv_wide_clean_psr = true;
+                m_qv_wide_clean_psr[0] = true;
                 wide_input = clean;
                 pre.has_commands = true;
             }
@@ -5388,7 +5395,7 @@ bool TemporalUpscaler::evaluate_quadview_mono(d3d12::CommandContext& copier, ID3
     // that was paid in every frame of the game. Not while the wide view has shown no interface for over a second: the
     // map's count, read back a few frames late, as for the wide view's pass below (a HUD that comes up goes along the
     // scene's motion vectors for those few frames, as every element does in its first frame). Without the map: as before.
-    std::array<d3d12::UiMotion::Block, 3> um_blocks{};
+    std::array<d3d12::UiMotion::Block, 4> um_blocks{};
     const bool um_idle = gui_map_ok && m_gui_map.idle_run() >= 120;
     const bool um_on = settings.ui_motion && !settings.test_no_ui_motion && steady_ui && !um_idle;
 
@@ -6657,6 +6664,513 @@ bool TemporalUpscaler::evaluate_quadview_mono(d3d12::CommandContext& copier, ID3
     return ok;
 }
 
+// [FOUR VIEWS fix185 25.12.2026] The tri-view with a wide view per eye (option "Four views", VR::is_four_views).
+// The wide view of an eye is drawn from the eye's own place: its picture is that eye's periphery as it is. Nothing is
+// reprojected, so nothing is missing beside arms, hands and the weapon and no outline moves with a distance; what the
+// three views do for that (StableDepth, MonoPeriphery, the gaps' filling and their two images per eye) is not made.
+// All the rest is evaluate_quadview_mono's, once per eye: the wide view without its interface through the periphery's
+// anti-aliasing (its own history), the interface collected over the frames, the eye pass with the large-scale light and
+// the tone table.
+// What was wrong with the four views until now (kept as a comparison for the debug menu since 27.10.2026):
+//  - the interface was put over the finished picture a second time by the pass the upscaler plugin had needed
+//    (UiRestorePass), from the wide view: an element the two views draw at places a little apart stood there twice (the
+//    green beams over the items: up to 0.03 tan, see [BEAM FIT 03.11.2026]);
+//  - game logic got the eye the render side was at (names and markers beside their places), and its main camera's frustum
+//    was the left eye's, whose middle is not the view's;
+//  - each wide view had its own eye's frustum: what the engine works out once per frame, with the first view it draws
+//    ([LIGHTS fix85]), was the left eye's;
+//  - the light TAA in the periphery and the separate eye passes: no large-scale light, no tone table.
+bool TemporalUpscaler::evaluate_quadview_four(d3d12::CommandContext& copier, ID3D12Resource* backbuffer, int32_t frame, bool dump_arg,
+    const quadview::DumpFrame& df) {
+#if REVR_RELEASE
+    constexpr bool dump = false; // [RELEASE SWITCH fix141]
+    (void)dump_arg;
+#else
+    const bool dump = dump_arg;
+#endif
+    auto& qv = quadview::State::get();
+    const auto settings = qv.settings();
+    auto vr = VR::get();
+    auto device = g_framework->get_d3d12_hook()->get_device();
+    constexpr auto UAV = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    constexpr auto ENGINE_STATE = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+
+    auto native = [](const sdk::intrusive_ptr<sdk::renderer::Texture>& tex) -> ID3D12Resource* {
+        if (tex == nullptr) {
+            return nullptr;
+        }
+
+        const auto container = tex->get_d3d12_resource_container();
+        return container != nullptr ? container->get_native_resource() : nullptr;
+    };
+
+    // what belongs to one eye's wide view
+    struct Wide {
+        ID3D12Resource* color{nullptr};
+        ID3D12Resource* depth{nullptr};
+        ID3D12Resource* mv{nullptr};
+        void* layer{nullptr};
+        std::array<float, 2> jitter{};
+        d3d12::GuiMap* map{nullptr};
+        d3d12::UiSteady* steady{nullptr};
+        int64_t* steady_frame{nullptr};
+        ID3D12Resource* hud{nullptr}; // the engine's copies without / with GUI
+        ID3D12Resource* fin{nullptr};
+        bool ui{false};      // ... are there
+        bool map_ok{false};  // the map of where they differ was made
+        bool collected{false};
+        ID3D12Resource* input{nullptr}; // without its interface
+        ID3D12Resource* image{nullptr}; // anti-aliased
+        bool linear{false};
+    };
+
+    std::array<Wide, 2> wides{};
+    wides[0].map = &m_gui_map;
+    wides[0].steady = &m_ui_steady;
+    wides[0].steady_frame = &m_ui_steady_frame;
+    wides[1].map = &m_gui_map_r;
+    wides[1].steady = &m_ui_steady_r;
+    wides[1].steady_frame = &m_ui_steady_r_frame;
+
+    for (uint32_t e = 0; e < 2; ++e) {
+        auto& w = wides[e];
+        const auto& state = m_eye_states[e];
+        w.color = native(state.color_copy);
+        w.depth = native(state.depth_copy);
+        w.mv = native(state.motion_vectors_copy);
+        w.layer = (void*)state.scene_layer.get();
+        w.input = w.color;
+
+        if (m_layers_in_use < 4 || state.scene_layer == nullptr || state.color == nullptr || w.color == nullptr || w.depth == nullptr || w.mv == nullptr) {
+            ++qv.skipped;
+            set_qv_status(std::format("waiting for the wide view of eye {} (scene layers found: {})", e, m_layers_in_use));
+            return false;
+        }
+
+        w.jitter = jitter_of_frame((size_t)get_evaluate_id(e) - 1u, (int64_t)(uint32_t)frame); // [JITTER LATCH 10.11.2026]
+    }
+
+    const auto fr = qv.frusta();
+
+    if (!fr.valid || !m_qv_layout.valid) {
+        ++qv.skipped;
+        set_qv_status("waiting for the eye frusta");
+        return false;
+    }
+
+    const float wide_tan_w = fr.wide_r - fr.wide_l;
+    const float wide_tan_h = fr.wide_t - fr.wide_b;
+
+    if (wide_tan_w <= 1e-4f || wide_tan_h <= 1e-4f) {
+        ++qv.skipped;
+        set_qv_status("four views: degenerate frustum");
+        return false;
+    }
+
+    // everything on the copier's list: nothing runs in between that would need a list of its own
+    auto* cmd = copier.cmd_list.Get();
+    auto& spans = d3d12::GpuSpans::get();
+    spans.stamp(cmd, (uint64_t)frame, d3d12::GpuSpans::PRE_BEGIN);
+    spans.set_mode((uint64_t)frame, d3d12::GpuSpans::MODE_ONE_LIST);
+    ++qv.path_frames[1];
+    copier.has_commands = true;
+
+    const bool with_ui = !settings.test_no_interface;
+
+    // ---- 0. the wide views without their interface ----------------------------------------------------------------------
+    for (uint32_t e = 0; e < 2; ++e) {
+        auto& w = wides[e];
+        void* layer = nullptr;
+        w.ui = with_ui && vr->ui_capture_pair(e == 0 ? VR::UI_CAPTURE_CENTRE : VR::UI_CAPTURE_WIDE_RIGHT, w.hud, w.fin, layer) && layer == w.layer;
+
+        if (!w.ui) {
+            w.hud = nullptr;
+            w.fin = nullptr;
+            continue;
+        }
+
+        // (the engine's output curve is the same in every view: measured on the left eye's)
+        if (e == 0 && !m_ui_curve.learn(device, cmd, w.fin, w.color, ENGINE_STATE, true)) {
+            static bool once = true;
+
+            if (once) {
+                REVR_LOG(spdlog::warn("[TemporalUpscaler] four views: output curve not measured: {}", m_ui_curve.last_error()));
+                once = false;
+            }
+        }
+
+        w.map_ok = w.map->dispatch(device, cmd, w.hud, w.fin);
+    }
+
+    spans.stamp(cmd, (uint64_t)frame, d3d12::GpuSpans::PRE_UI_CURVE);
+
+    for (uint32_t e = 0; e < 2; ++e) {
+        auto& w = wides[e];
+
+        if (!w.ui) {
+            continue;
+        }
+
+        // [NO INTERFACE fix118] with the frame's map: nothing read where it says that nothing was drawn
+        ID3D12Resource* const clean_map = w.map_ok && w.map->frame_texel_ok() ? w.map->map() : nullptr;
+        const auto cd = w.color->GetDesc();
+        const auto clean_format = d3d12::engine_copy_uav_format(cd.Format);
+        bool made = false;
+
+        if (clean_format == DXGI_FORMAT_UNKNOWN ||
+            !ensure_uav_image(device, m_qv_wide_clean[e], (uint32_t)cd.Width, cd.Height, clean_format,
+                e == 0 ? L"RE4VR left wide view without interface" : L"RE4VR right wide view without interface", &made)) {
+            continue;
+        }
+
+        auto* clean = m_qv_wide_clean[e].Get();
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition.pResource = clean;
+        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+
+        if (made) {
+            m_qv_wide_clean_psr[e] = false; // (a new image rests in UNORDERED_ACCESS)
+        }
+
+        if (m_qv_wide_clean_psr[e]) {
+            b.Transition.StateBefore = ENGINE_STATE;
+            b.Transition.StateAfter = UAV;
+            cmd->ResourceBarrier(1, &b);
+            m_qv_wide_clean_psr[e] = false;
+        }
+
+        if (m_ui_clean.dispatch(device, cmd, w.color, ENGINE_STATE, w.hud, w.fin, clean, m_ui_curve.table(), false, true, clean_map, w.map->stamp())) {
+            b.Transition.StateBefore = UAV;
+            b.Transition.StateAfter = ENGINE_STATE;
+            cmd->ResourceBarrier(1, &b);
+            m_qv_wide_clean_psr[e] = true;
+            w.input = clean;
+        }
+    }
+
+    spans.stamp(cmd, (uint64_t)frame, d3d12::GpuSpans::PRE_UI_CLEAN);
+
+    // [UI MOTION fix125, fix130] the interface's own motion; not while neither wide view has shown any for over a second
+    const auto idle = [](const Wide& w) { return w.map_ok && w.map->idle_run() >= 120; };
+    std::array<d3d12::UiMotion::Block, 4> um_blocks{};
+    const bool um_on = settings.ui_motion && !settings.test_no_ui_motion && !(idle(wides[0]) && idle(wides[1]));
+
+    if (um_on) {
+#if REVR_RELEASE
+        um_blocks = ui_motion_blocks(device, frame, false);
+#else
+        um_blocks = ui_motion_blocks(device, frame, dump || (m_qv_frame & 63) == 0);
+#endif
+    }
+
+    m_scope_eval_frame = (int64_t)(uint32_t)frame; // [SCOPE LENS fix160]
+
+    for (uint32_t e = 0; e < 2; ++e) {
+        auto& w = wides[e];
+
+        // ---- 1. the interface collected over the frames ([MENUS fix86]) -------------------------------------------------
+        if (w.ui && settings.ui_steady && !m_ui_steady_failed && w.map_ok && w.map->idle_run() < 120) {
+            d3d12::UiSteady::Params us{};
+            us.mv_scale_x = m_motion_scale[0] / (float)(std::max)(m_qv_layout.render_w, 1u);
+            us.mv_scale_y = m_motion_scale[1] / (float)(std::max)(m_qv_layout.render_h, 1u);
+            us.jitter_x = w.jitter[0];
+            us.jitter_y = w.jitter[1];
+            us.reset = *w.steady_frame + 1 != m_qv_frame;
+            us.weight_max = 4.0f;
+            us.only_around = settings.ui_steady_around && !settings.menu_backdrop; // [fix94]
+            us.ui_motion = um_blocks[e == 0 ? 0 : UI_VIEW_WIDE_RIGHT];
+
+            if (w.steady->dispatch(device, cmd, w.color, ENGINE_STATE, w.hud, w.fin, w.mv, ENGINE_STATE, w.map, us) && w.steady->color() != nullptr &&
+                w.steady->hud() != nullptr && w.steady->fin() != nullptr) {
+                w.collected = true;
+                *w.steady_frame = m_qv_frame;
+            } else {
+                m_ui_steady_failed = true;
+                REVR_LOG(spdlog::warn("[TemporalUpscaler] four views: the interface could not be collected over the frames ({}): the eye passes take the "
+                             "frame's own images",
+                    w.steady->last_error()));
+            }
+        }
+
+        // ---- 2. the wide view's anti-aliasing (history slot e) ------------------------------------------------------------
+        w.image = periphery_taa(device, cmd, e, w.input, w.mv, w.depth, settings, w.jitter[0], w.jitter[1]);
+
+        if (w.image == nullptr) {
+            ++qv.skipped; // (the status says why)
+            spans.stamp(cmd, (uint64_t)frame, d3d12::GpuSpans::PRE_END);
+            spans.resolve(cmd, (uint64_t)frame, d3d12::GpuSpans::PRE_BEGIN, d3d12::GpuSpans::PRE_END - d3d12::GpuSpans::PRE_BEGIN + 1);
+            return false;
+        }
+
+        w.linear = m_periphery_linear;
+    }
+
+    // (the reprojection's stamps: nothing between them here)
+    for (const auto s : {d3d12::GpuSpans::PRE_WIDE_TAA, d3d12::GpuSpans::PRE_BLOCK_MIN, d3d12::GpuSpans::PRE_REPROJECT_1, d3d12::GpuSpans::PRE_REPROJECT}) {
+        spans.stamp(cmd, (uint64_t)frame, s);
+    }
+
+    for (auto& w : wides) {
+        if (w.map_ok) {
+            w.map->copy_count(cmd, (uint64_t)frame);
+        }
+
+        w.map->collect((uint64_t)frame);
+    }
+
+    // [UI COPIES 30.10.2026] as with three views: two copies that differ everywhere for a second are cloned again once
+    if ((std::max)(m_gui_map.full_run(), m_gui_map_r.full_run()) >= 90 && !m_ui_copies_refreshed) {
+        m_ui_copies_refreshed = true;
+        vr->refresh_ui_capture("a wide view's two copies differ on every block for 90 frames");
+    } else if ((std::min)(m_gui_map.calm_run(), m_gui_map_r.calm_run()) >= 30) {
+        m_ui_copies_refreshed = false;
+    }
+
+    spans.stamp(cmd, (uint64_t)frame, d3d12::GpuSpans::PRE_END);
+    spans.resolve(cmd, (uint64_t)frame, d3d12::GpuSpans::PRE_BEGIN, d3d12::GpuSpans::PRE_END - d3d12::GpuSpans::PRE_BEGIN + 1);
+
+    // ---- 3. the interface: read where the eye's own wide view has it, whatever its depth (eye_x 0). Only the item beams
+    //         have a place to be looked for ([ITEM BEAMS], [BEAM FIT 03.11.2026]): a wide view draws them beside it. The
+    //         item icon's column goes along: a green button in it is no beam ------------------------------------------------
+    std::vector<quadview::GuiAnchor> items{};
+
+    if (settings.item_beams && quadview::game::has_item_beams() && (wides[0].map_ok || wides[1].map_ok)) {
+        std::vector<quadview::GuiAnchor> listed_now{};
+        std::vector<quadview::GuiAnchor> listed_done{};
+        uint64_t gui_frame = 0;
+        qv.gui_anchor_lists(listed_done, listed_now, gui_frame);
+        ++m_anchor_frame;
+
+        // [ANCHOR HOLD 03.11.2026] one entry per item, kept for a few frames when it is missing from both lists
+        for (const auto* list : {&listed_done, &listed_now}) {
+            for (const auto& a : *list) {
+                if (a.id != 0 && (a.kind == quadview::GuiAnchor::BEAM || (a.kind == quadview::GuiAnchor::PANEL && a.at_target))) {
+                    m_anchor_hold[a.id] = HeldAnchor{a, m_anchor_frame};
+                }
+            }
+        }
+
+        constexpr uint64_t HOLD_FRAMES = 4;
+
+        for (auto it = m_anchor_hold.begin(); it != m_anchor_hold.end();) {
+            if (m_anchor_frame - it->second.seen > HOLD_FRAMES) {
+                it = m_anchor_hold.erase(it);
+                continue;
+            }
+
+            items.push_back(it->second.a);
+            ++it;
+        }
+    }
+
+    // [DIRECT 8 BIT 30.10.2026] the headset textures the eye pass writes itself (as with three views)
+    ID3D12Resource* direct[2]{};
+
+    if (settings.direct_8bit && !dump && backbuffer != nullptr && backbuffer->GetDesc().Format == DXGI_FORMAT_R10G10B10A2_UNORM) {
+        for (int e = 0; e < 2; ++e) {
+            direct[e] = vr->direct_eye_target(e);
+        }
+
+        if (settings.desktop_mirror && !vr->is_flatscreen_overlay() && mirror_fits(backbuffer)) {
+            direct[0] = nullptr;
+        }
+    }
+
+    // ---- 4. per eye: fovea pass, eye pass ---------------------------------------------------------------------------------
+    std::array<QvEval, 2> evals{};
+
+    for (int32_t eye = 0; eye < 2; ++eye) {
+        auto& w = wides[eye];
+        auto& ev = evals[eye];
+        ev.eye = eye;
+        ev.slot = (uint32_t)eye;
+        ev.wide_state = (uint32_t)eye;
+        ev.inset_state = 2u + (uint32_t)eye;
+        ev.wide_id = get_evaluate_id((uint32_t)eye);
+        ev.fovea_id = get_qv_fovea_id((uint32_t)eye);
+        ev.to_backbuffer = eye == 0;
+        ev.dump_prefix = eye == 0 ? "L_" : "R_";
+        ev.mono_ui = true;
+        ev.wide_override = w.image;
+        ev.wide_override_linear = w.linear;
+
+        // the eye's part of its wide view (both linear in the tangent)
+        const auto id = w.image->GetDesc();
+        const float px = (float)id.Width / wide_tan_w;
+        const float py = (float)id.Height / wide_tan_h;
+        ev.wide_part[0] = (fr.eye_l[eye] - fr.wide_l) * px;
+        ev.wide_part[1] = (fr.wide_t - fr.eye_t[eye]) * py;
+        ev.wide_part[2] = (fr.eye_r[eye] - fr.eye_l[eye]) * px;
+        ev.wide_part[3] = (fr.eye_t[eye] - fr.eye_b[eye]) * py;
+
+        if (!(ev.wide_part[2] >= 8.0f) || !(ev.wide_part[3] >= 8.0f)) {
+            ++qv.skipped;
+            set_qv_status("four views: degenerate eye frustum");
+            return false;
+        }
+
+        ev.ui_centre_color = w.ui ? (w.collected ? w.steady->color() : w.color) : nullptr;
+        ev.ui_centre_hud = w.ui ? (w.collected ? w.steady->hud() : w.hud) : nullptr;
+        ev.ui_centre_fin = w.ui ? (w.collected ? w.steady->fin() : w.fin) : nullptr;
+        ev.ui_wide_jitter[0] = w.collected ? 0.0f : w.jitter[0];
+        ev.ui_wide_jitter[1] = w.collected ? 0.0f : w.jitter[1];
+        ev.gui_map = w.map_ok ? w.map : nullptr;
+        ev.direct_out = direct[eye];
+
+        // [MENUS fix82 / fix83] the fovea view went to its anti-aliasing with its interface; its two copies tell where that is
+        const auto& inset = m_eye_states[2 + eye];
+        void* layer = nullptr;
+        ev.ui_fovea_inside = true;
+
+        if (inset.scene_layer == nullptr || !vr->ui_capture_pair(eye, ev.ui_inside_hud, ev.ui_inside_fin, layer) || layer != (void*)inset.scene_layer.get()) {
+            ev.ui_inside_hud = nullptr;
+            ev.ui_inside_fin = nullptr;
+        }
+
+        ev.ui_motion = um_blocks[1 + eye];
+
+        auto& ui = ev.ui_params;
+        std::memcpy(ui.wide_tan, std::array<float, 4>{fr.wide_l, fr.wide_r, fr.wide_b, fr.wide_t}.data(), sizeof(ui.wide_tan));
+        std::memcpy(ui.eye_tan, std::array<float, 4>{fr.eye_l[eye], fr.eye_r[eye], fr.eye_b[eye], fr.eye_t[eye]}.data(), sizeof(ui.eye_tan));
+        ui.eye_x = 0.0f;
+        ui.panel_depth = vr->get_ui_distance();
+        ui.debug_tint = settings.debug_view == 5;
+        ui.curve = m_ui_curve.table();
+
+        // the beams and the icon in this eye's wide view, the nearest first
+        UiViewMatrices vm{};
+
+        if (!w.map_ok || items.empty() || w.map->gui_w() == 0 || w.map->gui_h() == 0 ||
+            !ui_view_matrices(eye == 0 ? 0 : UI_VIEW_WIDE_RIGHT, (int64_t)(uint32_t)frame, vm)) {
+            continue;
+        }
+
+        double vp[16];
+        quadview::ui_view_proj(vm.proj, vm.view, vp);
+
+        struct Item {
+            float tx, ty, depth;
+            bool beam;
+        };
+
+        std::vector<Item> seen{};
+
+        for (const auto& a : items) {
+            const bool beam = a.kind == quadview::GuiAnchor::BEAM;
+            const double cx = vp[0] * a.pos[0] + vp[4] * a.pos[1] + vp[8] * a.pos[2] + vp[12];
+            const double cy = vp[1] * a.pos[0] + vp[5] * a.pos[1] + vp[9] * a.pos[2] + vp[13];
+            const double cw = vp[3] * a.pos[0] + vp[7] * a.pos[1] + vp[11] * a.pos[2] + vp[15];
+
+            if (!(cw > 0.05) || !std::isfinite(cx) || !std::isfinite(cy)) {
+                continue; // behind the head
+            }
+
+            const float nx = (float)(cx / cw);
+            const float ny = (float)(cy / cw);
+
+            // (the item may be below the view, its beam not)
+            if (beam ? std::abs(nx) > 1.3f || ny > 1.3f || ny < -3.0f : std::abs(nx) > 1.5f || std::abs(ny) > 1.5f) {
+                continue;
+            }
+
+            seen.push_back({fr.wide_l + (nx * 0.5f + 0.5f) * wide_tan_w, fr.wide_b + (ny * 0.5f + 0.5f) * wide_tan_h, (float)cw, beam});
+        }
+
+        std::sort(seen.begin(), seen.end(), [](const Item& x, const Item& y) { return x.depth < y.depth; });
+        ui.anchor_count = (uint32_t)(std::min)(seen.size(), (size_t)d3d12::MonoUi::MAX_ANCHORS);
+
+        d3d12::GuiMap::BeamFit fit{};
+        const float ppx = (float)w.map->gui_w() / wide_tan_w;
+        const float ppy = (float)w.map->gui_h() / wide_tan_h;
+        fit.tan_per_texel[0] = 1.0f / ppx;
+        fit.tan_per_texel[1] = 1.0f / ppy;
+        fit.wide_left_top[0] = fr.wide_l;
+        fit.wide_left_top[1] = fr.wide_t;
+
+        for (uint32_t i = 0; i < ui.anchor_count; ++i) {
+            const float z = seen[i].depth;
+            ui.anchors[i][0] = seen[i].tx;
+            ui.anchors[i][1] = seen[i].ty;
+            ui.anchors[i][2] = z;
+
+            // (across, above, below: evaluate_quadview_mono's)
+            if (!seen[i].beam) {
+                ui.anchors[i][3] = 0.08f;
+                ui.anchor_ext[i][0] = 0.06f + 0.02f / z;
+                ui.anchor_ext[i][1] = 0.12f + 0.12f / z;
+                ui.anchor_ext[i][2] = 0.05f;
+                ui.anchor_ext[i][3] = 2.0f;
+                continue;
+            }
+
+            ui.anchors[i][3] = 0.0f;
+            ui.anchor_ext[i][0] = (std::min)(0.12f, 0.035f + 0.06f / z);
+            ui.anchor_ext[i][1] = (std::min)(1.5f, 0.05f + 2.0f / z);
+            ui.anchor_ext[i][2] = (std::min)(0.6f, 0.05f + 0.6f / z);
+            ui.anchor_ext[i][3] = 1.0f;
+
+            const float ax = (seen[i].tx - fr.wide_l) * ppx;
+            const float ay = (fr.wide_t - seen[i].ty) * ppy;
+            const int half = (std::clamp)((int)std::ceil(ui.anchor_ext[i][0] * ppx), 2, 63);
+            const int up = (std::clamp)((int)std::ceil(ui.anchor_ext[i][1] * ppy), 4, 600);
+            const int down = (std::clamp)((int)std::ceil(ui.anchor_ext[i][2] * ppy), 2, 200);
+            const uint32_t k = fit.count++;
+            fit.box[k][0] = (int32_t)std::floor(ax) - half;
+            fit.box[k][1] = (int32_t)std::floor(ay) - up;
+            fit.box[k][2] = (int32_t)std::floor(ax) + half;
+            fit.box[k][3] = (int32_t)std::floor(ay) + down;
+            fit.anchor_x[k] = ax;
+            fit.anchor_y[k] = ay;
+            fit.index[k] = i;
+        }
+
+        if (fit.count > 0) {
+            w.map->fit_beams(device, cmd, fit);
+        }
+    }
+
+#if !REVR_RELEASE // [RELEASE SWITCH fix141] for the log and the dumps only
+    {
+        const auto ui_report = std::format("four views: interface copies wide L {} R {}, collected L {} R {}, item beams L {} R {}, output curve measured {}{}", wides[0].ui,
+            wides[1].ui, wides[0].collected, wides[1].collected, evals[0].ui_params.anchor_count, evals[1].ui_params.anchor_count, m_ui_curve.table() != nullptr,
+            um_on ? " | " + m_ui_motion_report : std::string{" | interface motion: resting or off"});
+        std::scoped_lock _{m_qv_status_mutex};
+        m_ui_report = ui_report;
+
+        if (dump) {
+            m_qv_dump_header += "  " + ui_report + "\n  interface copies: " + vr->ui_capture_report() + "\n";
+        }
+    }
+
+    if (dump) {
+        for (uint32_t e = 0; e < 2; ++e) {
+            const std::string p = e == 0 ? "L_" : "R_";
+            const auto& w = wides[e];
+            m_qv_dump.add(device, cmd, w.color, ENGINE_STATE, p + "1_input_wide_color");
+            m_qv_dump.add(device, cmd, w.depth, ENGINE_STATE, p + "1_input_wide_depth");
+            m_qv_dump.add(device, cmd, w.mv, ENGINE_STATE, p + "1_input_wide_motion");
+
+            if (w.ui) {
+                m_qv_dump.add(device, cmd, w.hud, D3D12_RESOURCE_STATE_COMMON, p + "1_wide_ui_copy_without_gui");
+                m_qv_dump.add(device, cmd, w.fin, D3D12_RESOURCE_STATE_COMMON, p + "1_wide_ui_copy_with_gui");
+            }
+
+            m_qv_dump_header += std::format("  {}wide view: its eye's part x {:.2f} y {:.2f} {:.2f} x {:.2f} texels of the anti-aliased image\n", p, evals[e].wide_part[0],
+                evals[e].wide_part[1], evals[e].wide_part[2], evals[e].wide_part[3]);
+        }
+    }
+#endif
+
+    bool ok = true;
+
+    for (int32_t eye = 0; eye < 2; ++eye) {
+        ok &= evaluate_quadview_eye(copier, backbuffer, frame, evals[eye], dump, df);
+    }
+
+    return ok;
+}
+
 bool TemporalUpscaler::evaluate_quadview_eye(d3d12::CommandContext& copier, ID3D12Resource* backbuffer, int32_t frame, const QvEval& ev, bool dump_arg,
     const quadview::DumpFrame& df) {
 #if REVR_RELEASE
@@ -6744,7 +7258,16 @@ bool TemporalUpscaler::evaluate_quadview_eye(d3d12::CommandContext& copier, ID3D
 
     // [EYE COMPOSE 29.10.2026] the shared periphery: enlargement, fovea composite, interface and post pass in one pass per
     // eye (d3d12::EyeCompose); the separate passes below stay for a wide view per eye, and if that pass cannot be built
-    const bool fused = ev.mono_ui && ev.wide_override != nullptr && !settings.separate_eye_passes && m_eye_compose.ready(device);
+    // [FOUR VIEWS fix185] ... with four views the only way (an eye shows a part of its wide view): if it cannot run, three views
+    // from the next set-up on
+    const bool part = ev.wide_part[2] > 0.0f;
+    const bool fused = ev.mono_ui && ev.wide_override != nullptr && (!settings.separate_eye_passes || part) && m_eye_compose.ready(device);
+
+    if (part && !fused) {
+        REVR_LOG(spdlog::error("[TemporalUpscaler] four views: the eye pass does not run ({}), three views instead", m_eye_compose.last_error()));
+        qv.no_four_views();
+        return false;
+    }
 
     if (ev.mono_ui && ev.wide_override != nullptr && !settings.separate_eye_passes && !fused && !m_eye_compose_logged) {
         REVR_LOG(spdlog::error("[TemporalUpscaler] eye pass not available ({}), the separate passes are used", m_eye_compose.last_error()));
@@ -6922,7 +7445,7 @@ bool TemporalUpscaler::evaluate_quadview_eye(d3d12::CommandContext& copier, ID3D
             sp.reset = m_qv_staa_frame[slot] + 1 != m_qv_frame;
             std::memcpy(sp.depth_k, depth_k, sizeof(sp.depth_k));
             sp.depth_k_valid = depth_k_valid;
-            scope_lens(ev.inset_state, (int64_t)(uint32_t)frame, sp); // [SCOPE LENS fix160]
+            scope_lens(1u + (uint32_t)eye, (int64_t)(uint32_t)frame, sp); // [SCOPE LENS fix160] (the fovea views are 1 and 2 there)
             sp.debug_view = (uint32_t)(std::max)(st.debug_view, 0);
             sp.split_x = st.split && cmp != nullptr ? m_qv_layout.inset_w / 2 : 0u;
             sp.split_src = sp.split_x != 0 ? cmp : nullptr;
@@ -7044,7 +7567,7 @@ bool TemporalUpscaler::evaluate_quadview_eye(d3d12::CommandContext& copier, ID3D
     spans.stamp(cmd, (uint64_t)frame, eye == 0 ? d3d12::GpuSpans::COPIER_FOVEA_L : d3d12::GpuSpans::COPIER_FOVEA_R);
 
     // the periphery's separate enlargement (after the fovea pass, so the time spans of both ways cover the same work)
-    if (!fused || dump) {
+    if (!fused || (dump && !part)) {
         if (!ensure_qv_wide_safe(device, image_slot, img_w, img_h, bb.Format)) {
             set_qv_status("periphery: could not create the eye image");
             qv.mark_failed(m_qv_init_generation, "periphery: could not create the eye image");
@@ -7194,7 +7717,7 @@ bool TemporalUpscaler::evaluate_quadview_eye(d3d12::CommandContext& copier, ID3D
         cp.light_limit = settings.light_limit;       // [GLOW 13.11.2026]
         cp.light_add_only = settings.light_add_only;
         cp.light_auto = settings.light_auto;          // [AUTO LIGHT 14.11.2026]
-        cp.light_gaps_out = scope_at_the_eye();       // [SCOPE NEAR fix170]
+        cp.light_gaps_out = m_qv_mono && scope_at_the_eye(); // [SCOPE NEAR fix170] ([FOUR VIEWS fix185] four views have no gaps)
 
         // [SCOPE EYE fix173] The wide view stands at the other eye: this one's periphery has the scope beside its place (it is twice
         // as far off and nearer than the search reaches), and light taken from there would be wrong. It fades out on the way.
@@ -7209,6 +7732,7 @@ bool TemporalUpscaler::evaluate_quadview_eye(d3d12::CommandContext& copier, ID3D
         cp.encode_periphery = encode != 0;
         cp.holes_to_fovea = ev.wide_override != nullptr && settings.mono_periphery && settings.hole_band; // [HOLE BAND 13.11.2026]
         cp.menu_backdrop = settings.menu_backdrop; // [MENU BACKDROP 15.11.2026]
+        std::memcpy(cp.crop, ev.wide_part, sizeof(cp.crop)); // [FOUR VIEWS fix185]
         cp.ui = ev.ui_params;
 
         if (have_rect) {
@@ -7262,7 +7786,8 @@ bool TemporalUpscaler::evaluate_quadview_eye(d3d12::CommandContext& copier, ID3D
 
         // [MENUS fix81 17.11.2026] the interface read where the frame's jitter put it
         // [MENUS fix82 17.11.2026] the fovea image holds its view's interface (the view went to the anti-aliasing as it was)
-        if (test_ui && settings.steady_interface) {
+        // ([FOUR VIEWS fix185] with four views always: there is no other way there)
+        if (test_ui && (settings.steady_interface || !m_qv_mono)) {
             cp.fovea_ui_inside = ev.ui_fovea_inside && have_rect && use_fovea;
             cp.fovea_jitter[0] = inset_in.jitter_x;
             cp.fovea_jitter[1] = inset_in.jitter_y;
@@ -7364,7 +7889,8 @@ bool TemporalUpscaler::evaluate_quadview_eye(d3d12::CommandContext& copier, ID3D
             const uint32_t periphery_aa_now = m_periphery_running.load(std::memory_order_relaxed);
             set_qv_status(std::format("active: render {}x{} x{}, fovea {}x{}{}{}", m_qv_layout.render_w, m_qv_layout.render_h, m_qv_mono ? 3 : 4,
                 m_qv_layout.inset_w, m_qv_layout.inset_h, fovea_taa ? ", fovea: mod TAA" : (m_qv_fsr ? (m_qv_fsr_atlas.valid ? ", fovea: FSR 4 by the mod, one pass" : ", fovea: FSR 4 by the mod, a pass per eye") : ", fovea: upscaler plugin"),
-                !m_qv_mono ? ", a wide view per eye"
+                !m_qv_mono ? (periphery_aa_now == 2 ? ", four views (supersampling TAA, 2x image)" : periphery_aa_now == 1 ? ", four views (supersampling TAA)"
+                              : m_periphery_calm.load(std::memory_order_relaxed) ? ", four views (calm light TAA)" : ", four views")
                 : periphery_aa_now == 2 ? ", shared periphery (supersampling TAA, 2x image)"
                 : periphery_aa_now == 1 ? ", shared periphery (supersampling TAA)"
                 : m_periphery_calm.load(std::memory_order_relaxed) ? ", shared periphery (calm light TAA)" : ", shared periphery"));

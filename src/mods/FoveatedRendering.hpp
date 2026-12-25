@@ -351,9 +351,10 @@ private:
     const ModSlider::Ptr m_offset_y{ModSlider::create(generate_name("GazeOffsetY"), -0.5f, 0.5f, 0.0f)};
     const ModToggle::Ptr m_declare_sdk{ModToggle::create(generate_name("DeclareSDK2_15"), true)};
     const ModToggle::Ptr m_log_periodic{ModToggle::create(generate_name("DebugPeriodicLog"), QV_DEFAULT(false, true))};
-    // [MONO PERIPHERY 27.10.2026] the periphery of both eyes from ONE wide view (three scene layers); off = one wide view
-    // per eye (four), for comparison (see quadview::Settings)
-    const ModToggle::Ptr m_mono_periphery{ModToggle::create(generate_name("QuadViewMonoPeriphery"), true)};
+    // [FOUR VIEWS fix185 25.12.2026] off: the periphery of both eyes from ONE wide view, reprojected (three scene layers); on: a
+    // wide view per eye (four). See TemporalUpscaler::evaluate_quadview_four. (A new key: the debug menu's old comparison,
+    // QuadViewMonoPeriphery, is not taken over.)
+    const ModToggle::Ptr m_four_views{ModToggle::create(generate_name("QuadViewFourViews"), false)};
     // [VIEW RACE 03.11.2026] who gets the head's view, between the eyes, for game logic (item names, markers, aiming): see
     // quadview::State::head_view_mode (new key: the toggle of 12:00 is not taken over)
     const ModCombo::Ptr m_head_view_logic{ModCombo::create(generate_name("QuadViewHeadViewMode"),
@@ -388,7 +389,7 @@ private:
         *m_mode, *m_preset, *m_fraction, *m_ratio, *m_taa_feedback, *m_fovea_aa, *m_ftaa_feedback, *m_ftaa_clip, *m_ftaa_filter,
         *m_ftaa_new_soft, *m_ftaa_motion, *m_ftaa_depth, *m_ftaa_sharpen, *m_ftaa_dilate, *m_ftaa_catmull, *m_ftaa_luma, *m_ftaa_fast,
         *m_brightness_match, *m_tone_match, *m_periphery_light, *m_light_px, *m_feather, *m_deadzone, *m_center_when_zoomed, *m_scope_no_trails, *m_scope_picture, *m_scope_sharp, *m_scope_quality, *m_scope_pool, *m_scope_near, *m_scope_eye_view, *m_scope_eye_distance, *m_smoothing, *m_invert_x, *m_invert_y, *m_offset_x, *m_offset_y,
-        *m_declare_sdk, *m_log_periodic, *m_mono_periphery, *m_head_view_logic, *m_hole_fill, *m_item_beams, *m_early_imgui, *m_desktop_mirror, *m_small_window, *m_ui_motion, *m_direct_8bit,
+        *m_declare_sdk, *m_log_periodic, *m_four_views, *m_head_view_logic, *m_hole_fill, *m_item_beams, *m_early_imgui, *m_desktop_mirror, *m_small_window, *m_ui_motion, *m_direct_8bit,
         *m_skip_fovea_ui_update, *m_gpu_guard_opt, *m_gpu_guard_start_pct, *m_ui_around, *m_diag_off, *m_debug_dred,
         *m_fovea_ray_tracing,
         // [SUPER TAA 16.11.2026]

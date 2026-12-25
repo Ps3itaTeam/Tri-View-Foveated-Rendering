@@ -95,7 +95,9 @@ void D3D12Component::apply_post_pass(VR* vr, ID3D12Device* device, uint64_t fram
     // [MONO UI 27.10.2026] with the shared periphery the interface is already in the eye images (TemporalUpscaler, MonoUi):
     // the copies of [0] / [1] are the fovea views', whose interface covers only the fovea (it was restored here as if it
     // covered the whole eye: the giant title logo of the test of 27.10.2026)
-    if (upscaling && !vr->is_mono_periphery()) {
+    // ([FOUR VIEWS fix185] with four views too: the old pass put the wide view's interface over the finished image a second
+    // time, and where the two views draw an element at places a little apart it was there twice)
+    if (upscaling && !vr->is_stereo_fovea()) {
         for (int e = 0; e < 2; ++e) {
             auto& cap = vr->m_ui_capture[e];
 
@@ -230,7 +232,7 @@ void D3D12Component::dump_quadview_eyes(ID3D12Device* device) {
 
     const auto& vr = VR::get();
     const char* note = vr->is_mono_periphery() ? " (left = shared wide view reprojected + clone 0, right = shared wide view reprojected + clone 1)"
-                       : vr->is_stereo_fovea()   ? " (left = primary camera + clone 1, right = clone 0 + clone 2)"
+                       : vr->is_stereo_fovea()   ? " (four views: left = primary camera + clone 1, right = clone 0 + clone 2)"
                                                  : " (left = primary camera, right = clone 0)";
     const auto bl = vr->get_shifted_bounds(false);
     const auto br = vr->get_shifted_bounds(true);

@@ -790,7 +790,6 @@ void FoveatedRendering::on_config_load(const utility::Config& cfg) {
         pin(m_brightness_match);
         pin(m_tone_match);
         pin(m_head_view_logic);
-        pin(m_mono_periphery);
         pin(m_debug_dred);
         pin(m_scope_show_lens);
         m_log_periodic->value() = false;
@@ -984,7 +983,7 @@ quadview::Settings FoveatedRendering::current_settings() const {
     s.deadzone = m_deadzone->value();
     s.debug_border = m_debug_border;
     s.debug_view = m_debug_view;
-    s.mono_periphery = m_mono_periphery->value();
+    s.mono_periphery = !m_four_views->value(); // [FOUR VIEWS fix185]
     quadview::State::get().head_view_mode = std::clamp(m_head_view_logic->value(), 0, 2); // [VIEW RACE 03.11.2026]
     quadview::State::get().fovea_ray_tracing = m_fovea_ray_tracing->value();               // [FOVEA RAY TRACING 12.11.2026]
     s.hole_fill = m_hole_fill->value();
@@ -2059,7 +2058,8 @@ bool FoveatedRendering::on_pre_overlay_layer_update(sdk::renderer::layer::Overla
         return true;
     }
 
-    if (vr->is_quadview_inset_layer(layer->get_parent())) {
+    // ([FOUR VIEWS fix185] with four views the right eye's wide view too: one interface update a frame, the main camera's)
+    if (vr->is_quadview_clone_layer(layer->get_parent())) {
 #if !REVR_RELEASE // [RELEASE SWITCH fix141] counters for the CPU test and the status line
         if (test) {
             m_ctest_overlay_skipped.fetch_add(1, std::memory_order_relaxed);
@@ -2365,12 +2365,14 @@ void FoveatedRendering::gpu_guard_watch(Clock::time_point now, bool active) {
             add(GS_OUTLINES, GS_SAVE_OUTLINES);
         }
 
-        if (mono && pa == 2) {
+        // ([FOUR VIEWS fix185] with four views the same steps, without the outlines (nothing is reprojected); the periphery's
+        // anti-aliasing runs twice there)
+        if (pa == 2) {
             add(GS_PERIPHERY_1X, GS_SAVE_1X_WITH_OUTLINES - saves[step_count]);
         }
 
-        if (mono && (pa == 1 || pa == 2)) {
-            add(GS_CALM, GS_SAVE_CALM);
+        if (pa == 1 || pa == 2) {
+            add(GS_CALM, mono ? GS_SAVE_CALM : 2.0 * GS_SAVE_CALM);
         }
     }
     const int extreme_level = fovea_2x ? step_count + 1 : 0;
@@ -3214,7 +3216,7 @@ std::string FoveatedRendering::build_snapshot(const char* title) {
     o += std::format("  surplus clone layers switched off total={} reprojections total={}\n", qv.skipped_layers.load(), qv.reprojections.load());
     o += std::format("  interface: composed total={} without copies total={} | {}\n", qv.ui_composed.load(), qv.ui_missing.load(), up->get_ui_report());
 
-    if (vr->is_mono_periphery()) {
+    if (vr->is_stereo_fovea()) {
         const auto f = qv.frusta();
         o += std::format("  frusta (tan): eye L x {:.3f}..{:.3f} y {:.3f}..{:.3f} | eye R x {:.3f}..{:.3f} | wide x {:.3f}..{:.3f} y {:.3f}..{:.3f} | eye offsets x L {:+.4f} R {:+.4f} m\n",
             f.eye_l[0], f.eye_r[0], f.eye_b[0], f.eye_t[0], f.eye_l[1], f.eye_r[1], f.wide_l, f.wide_r, f.wide_b, f.wide_t, f.eye_x[0], f.eye_x[1]);
@@ -3626,7 +3628,7 @@ void FoveatedRendering::ptest_start() {
     }
 
     if (!VR::get()->is_mono_periphery()) {
-        REVR_LOG(set_message("GPU pass test: switch the shared periphery on first."));
+        REVR_LOG(set_message("GPU pass test: choose 3 views first."));
         return;
     }
 
@@ -8395,6 +8397,43 @@ void FoveatedRendering::draw_settings() {
         g_framework->pop_menu_toggle_style();
     }
 
+    // [FOUR VIEWS fix185 25.12.2026] three or four views (key QuadViewFourViews)
+    const auto four_views_off = quadview::State::get().four_views_off();
+    const bool four_views = m_four_views->value() && four_views_off == quadview::State::FOUR_OK;
+    {
+        static const char* view_names[] = {"3 views (recommended)", "4 views (exact next to arms and weapon, heavier)"};
+        int view_index = m_four_views->value() ? 1 : 0;
+
+        g_framework->push_menu_toggle_style();
+        ImGui::PushID(m_four_views.get());
+
+        if (menu_text::Combo("Number of views", &view_index, view_names, 2)) {
+            m_four_views->value() = view_index == 1;
+            quadview::State::get().allow_four_views();
+            changed = true;
+        }
+
+        QV_TIP("How the picture outside the sharp area is made.\n"
+               "3 views: the game draws it once and the mod fits it to each eye. This is the fastest way.\n"
+               "  Next to your arms, hands and weapon a thin strip can't be seen in that one picture: it is filled in.\n"
+               "4 views: the game draws it for each eye. Nothing has to be filled in, so what is next to your arms\n"
+               "  and weapon is the real scene, with the right depth.\n"
+               "  It costs more: more work for the graphics card and the processor, and more video memory.\n"
+               "  Small things like shadows or leaves can differ a little between the two eyes there.\n"
+               "The sharp area is the same with both. If the game gets less smooth with 4 views, go back to 3 or make\n"
+               "the sharp area smaller. After a change wait 10 to 15 seconds.");
+
+        ImGui::PopID();
+        g_framework->pop_menu_toggle_style();
+
+        if (m_four_views->value() && !four_views) {
+            ImGui::TextWrapped("%s", four_views_off == quadview::State::FOUR_RAY_TRACING
+                ? "3 views are used now: 4 views need the game's ray tracing off. Turn it off in the game's options,\n"
+                  "then choose 3 views and 4 views again here."
+                : "4 views could not be started on this system: 3 views are used.");
+        }
+    }
+
     if (!vr->is_using_multipass()) {
         ImGui::TextWrapped("%s", "Not active: it needs the Multipass rendering mode.");
     } else if (!up->activated()) {
@@ -8496,7 +8535,7 @@ void FoveatedRendering::draw_settings() {
                                            "Lightest: the softest and the cheapest.");
     }
 
-    if (m_periphery_aa->value() != 0 && m_periphery_aa->value() != 3 && vr->is_mono_periphery()) {
+    if (m_periphery_aa->value() != 0 && m_periphery_aa->value() != 3) {
         // (what the last frame's periphery got, when it is less than chosen)
         const auto running = up->periphery_running();
         const auto why = up->periphery_why();
@@ -8509,9 +8548,9 @@ void FoveatedRendering::draw_settings() {
         }
     }
 
-    if (m_periphery_aa->value() == 3 && vr->is_mono_periphery()) {
+    if (m_periphery_aa->value() == 3) {
         // [CALM fix100 20.11.2026] (nothing to set: its values are those of the reference model)
-    } else if (m_periphery_aa->value() == 0 || !vr->is_mono_periphery()) {
+    } else if (m_periphery_aa->value() == 0) {
         changed |= m_taa_feedback->draw("Outside area steadiness (higher = calmer, more trails)");
         QV_TIP("Higher: calmer image outside the sharp area, but moving things can leave trails.");
     } else {
@@ -8531,7 +8570,7 @@ void FoveatedRendering::draw_settings() {
     // [GPU GUARD fix91 19.11.2026]
     const auto draw_guard_state = [&] {
         if (m_gpu_guard_opt->value() && m_staa_scale->value() == 0 &&
-            !((m_periphery_aa->value() == 1 || m_periphery_aa->value() == 2) && vr->is_mono_periphery())) {
+            !(m_periphery_aa->value() == 1 || m_periphery_aa->value() == 2)) {
             menu_text::hint_text("%s", "Nothing to lower: both anti-aliasings are already on their lightest setting.");
         } else if (m_gpu_relief) {
             ImGui::PushStyleColor(ImGuiCol_Text, ImVec4{1.0f, 0.75f, 0.25f, 1.0f});
@@ -8614,7 +8653,12 @@ void FoveatedRendering::draw_settings() {
 #if !defined(RE4)
     // [FOVEA RAY TRACING 12.11.2026]
     g_framework->push_menu_toggle_style();
-    changed |= m_fovea_ray_tracing->draw("Ray tracing in the sharp area too (experimental, can crash)");
+
+    if (m_fovea_ray_tracing->draw("Ray tracing in the sharp area too (experimental, can crash)")) {
+        quadview::State::get().allow_four_views(); // [FOUR VIEWS fix185]
+        changed = true;
+    }
+
     QV_TIP("With the game's ray tracing on, the sharp area gets it too. It uses more GPU power and can crash the game,\n"
            "mostly when a level loads.");
     g_framework->pop_menu_toggle_style();
@@ -8634,6 +8678,8 @@ void FoveatedRendering::draw_settings() {
     if (m_periphery_light->value()) {
         changed |= m_light_px->draw("  smoothness");
     }
+    // ([FOUR VIEWS fix185] what only three views need is grey with four)
+    ImGui::BeginDisabled(four_views);
     g_framework->push_menu_toggle_style();
     changed |= m_hole_fill->draw("Fill the gaps beside arms and hands");
     QV_TIP("Next to your arms, hands and weapon small gaps can appear outside the sharp area: they are filled with the background.");
@@ -8643,16 +8689,19 @@ void FoveatedRendering::draw_settings() {
     changed |= m_stable_depth->draw("Steady outlines outside the sharp area");
     QV_TIP("Stops the outlines of near objects from flickering outside the sharp area.");
     g_framework->pop_menu_toggle_style();
+    ImGui::EndDisabled();
     // [LIGHTS fix85 18.11.2026]
     g_framework->push_menu_toggle_style();
     changed |= m_wide_first->draw("Steady lights when you move your eyes");
     QV_TIP("Stops some lights from flickering outside the sharp area when you move your eyes.");
     g_framework->pop_menu_toggle_style();
     // [MENUS fix81 17.11.2026]
+    ImGui::BeginDisabled(four_views); // ([FOUR VIEWS fix185] always so with four views)
     g_framework->push_menu_toggle_style();
     changed |= m_steady_interface->draw("Steady game menus");
     QV_TIP("Keeps the pause menu, the inventory and the HUD sharp and still.");
     g_framework->pop_menu_toggle_style();
+    ImGui::EndDisabled();
     if (quadview::game::has_item_beams()) {
         g_framework->push_menu_toggle_style();
         changed |= m_item_beams->draw("Green item beams on their item");
@@ -8689,6 +8738,7 @@ void FoveatedRendering::draw_settings() {
     QV_TIP("How finely the game draws the picture inside a rifle scope. Lower = less work for the graphics card and a\n"
            "smoother start when you look through the scope. The lens is small: above 1 you hardly see a difference.\n"
            "\"Enable Scope Tweaks\" under Graphics goes before this.");
+    ImGui::BeginDisabled(four_views); // ([FOUR VIEWS fix185] nothing stands beside its place and nothing is missing there)
     g_framework->push_menu_toggle_style();
     changed |= m_scope_near->draw("No light and shadow beside a rifle scope held close");
     QV_TIP("A scope very near to the eye stood a little beside its place in the area around where you look, and left\n"
@@ -8701,6 +8751,7 @@ void FoveatedRendering::draw_settings() {
     changed |= m_scope_eye_distance->draw("How close the scope has to be (cm)");
     QV_TIP("The option above starts only when the lens is nearer to your eye than this, and stops 3 cm further away.\n"
            "Held further away, nothing changes. Recommended: 12.");
+    ImGui::EndDisabled();
     g_framework->push_menu_toggle_style();
     changed |= m_scope_pool->draw("No stutter when you look through a rifle scope");
     QV_TIP("Each time you look through a scope the game asks for new video memory and stops for a moment.\n"
@@ -8828,12 +8879,6 @@ void FoveatedRendering::draw_settings() {
 
         // [VIEW RACE 03.11.2026] for comparison: item names that jump sideways
         if (m_head_view_logic->draw("Head's view for game logic (item names, markers)")) {
-            g_framework->request_save_config();
-        }
-
-        // [MONO PERIPHERY 27.10.2026] for comparison: does a fault come from the reprojection of the shared wide view?
-        if (m_mono_periphery->draw("Shared periphery (off = one wide view per eye, 4 scene layers, for comparison)")) {
-            m_options_dirty = true;
             g_framework->request_save_config();
         }
 

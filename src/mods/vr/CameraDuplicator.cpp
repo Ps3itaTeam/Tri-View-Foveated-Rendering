@@ -1581,6 +1581,12 @@ void CameraDuplicator::sync_clone_ray_tracing(size_t wanted) {
         }
     }
 
+    // [FOUR VIEWS fix185] four views with the clones' ray tracing off: clone 0 is the right eye's wide view, the left eye's has it
+    if (game_on && !option && wanted > 0 && !quadview::State::get().mono_periphery() && VR::get()->is_four_views()) {
+        REVR_LOG(spdlog::info("[CameraDuplicator] four views: the game's ray tracing is on and the clones have none, three views instead"));
+        quadview::State::get().no_four_views(quadview::State::FOUR_RAY_TRACING);
+    }
+
     const bool game_use = game_on && option;
     const bool game_changed = old_rt != m_rt_game_component;
 

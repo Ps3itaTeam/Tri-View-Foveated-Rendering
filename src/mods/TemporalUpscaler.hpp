@@ -102,7 +102,7 @@ public:
     uint32_t periphery_why() const { return m_periphery_why.load(std::memory_order_relaxed); }
     static const char* periphery_why_text(uint32_t why) {
         switch (why) {
-        case PW_NOT_SHARED: return "only with the shared periphery";
+        case PW_NOT_SHARED: return "not for this view";
         case PW_FAILED: return "a pass failed: see the framework log";
         case PW_SIZES: return "the wide view's depth or motion has another size than its colour";
         case PW_NO_2X: return "the reprojection's passes for the image of twice the size could not be made: image of the wide view's size";
@@ -213,6 +213,9 @@ private:
         // render density, resting in UNORDERED_ACCESS): the spatial upscale starts from it, no TAA pass of its own
         ID3D12Resource* wide_override{nullptr};
         bool wide_override_linear{false};
+        // [FOUR VIEWS fix185] ... it is the eye's own wide view, anti-aliased but whole (the frustum of both eyes): the part
+        // of it this eye shows (left, top, width, height in its texels; the width 0: all of it is the eye's)
+        float wide_part[4]{};
         // [MONO PERIPHERY] the fovea upscaler reads this instead of the engine copy (interface taken out), same format
         ID3D12Resource* inset_color_override{nullptr};
         // [MONO UI 27.10.2026] the interface of this eye is put together after the composite (d3d12::MonoUi): the shared
@@ -252,6 +255,9 @@ private:
     // left [2] fovea right. The wide view gets its TAA once, is reprojected to each eye, then each eye goes through
     // evaluate_quadview_eye with the reprojected periphery.
     bool evaluate_quadview_mono(d3d12::CommandContext& copier, ID3D12Resource* backbuffer, int32_t frame, bool dump, const quadview::DumpFrame& df);
+    // [FOUR VIEWS fix185 25.12.2026] ... with a wide view per eye: states [0] / [1] the left / right eye's wide view, [2] / [3] the
+    // fovea views. As above without the reprojection: each eye's periphery is its own wide view.
+    bool evaluate_quadview_four(d3d12::CommandContext& copier, ID3D12Resource* backbuffer, int32_t frame, bool dump, const quadview::DumpFrame& df);
     // [PERIPHERY] light TAA of a wide view at the render size (history slot `slot`): the new history image, or nullptr
     // (status set, quad view marked failed)
     // jitter_x / y: this view's jitter in pixels as the upscaler gets it (TAA QUALITY: the frame is rebuilt at the centre)
@@ -395,6 +401,8 @@ private:
     // not run (logged once), the eye passes take the frame's own images as before
     d3d12::UiSteady m_ui_steady{};
     int64_t m_ui_steady_frame{-10};
+    d3d12::UiSteady m_ui_steady_r{}; // [FOUR VIEWS fix185] the right eye's own wide view (made when four views first show interface)
+    int64_t m_ui_steady_r_frame{-10};
 
     // [UI MOTION fix125 22.11.2026] The interface's own motion for the temporal passes (vr/d3d12/UiMotion.hpp). Each
     // view's projection and view matrix without jitter, of the frame and of the frame before as the engine holds them for
@@ -409,7 +417,10 @@ private:
         float old_view[16]{};
     };
 
-    UiViewMatrices m_ui_views_by_frame[3][8]{};
+    // ([FOUR VIEWS fix185] four views: [0] the left eye's wide view, [1] / [2] the fovea views as ever, [3] the right eye's
+    // wide view)
+    static constexpr size_t UI_VIEW_WIDE_RIGHT = 3;
+    UiViewMatrices m_ui_views_by_frame[4][8]{};
     bool ui_view_matrices(size_t view, int64_t frame, UiViewMatrices& out) const;
 
     // [SCOPE LENS fix160 22.12.2026] Where the ScopeCamera (RE4: the camera of every scope's picture) stood when a frame was
@@ -512,7 +523,7 @@ private:
     uint32_t m_scope_maps{0};
     uint32_t m_scope_tick{0};
     int64_t m_scope_eval_frame{-1}; // the frame whose passes are recorded (periphery_super_taa)
-    std::array<d3d12::UiMotion::Block, 3> ui_motion_blocks(ID3D12Device* device, int32_t frame, bool want_report);
+    std::array<d3d12::UiMotion::Block, 4> ui_motion_blocks(ID3D12Device* device, int32_t frame, bool want_report);
     d3d12::UiMotion m_ui_motion{};
     std::string m_ui_motion_report{};
     bool m_ui_steady_failed{false};
@@ -571,17 +582,18 @@ private:
     void fsr_direct_release();
     // [MONO UI 27.10.2026] the wide view without its interface (input of its TAA and the reprojection), the eye images with
     // their interface put together, and the pass that does it
-    ComPtr<ID3D12Resource> m_qv_wide_clean{};
+    std::array<ComPtr<ID3D12Resource>, 2> m_qv_wide_clean{}; // ([FOUR VIEWS fix185] [1]: the right eye's own wide view)
     // [CAPTURE fix82 17.11.2026] the place of a capture's chain (a point of the left eye's image beside the fovea rectangle),
     // kept from the capture's first frame for all its frames
     float m_sc_side[2]{0.0f, 0.0f};
-    bool m_qv_wide_clean_psr{false};
+    std::array<bool, 2> m_qv_wide_clean_psr{false, false};
     std::array<ComPtr<ID3D12Resource>, 2> m_qv_ui_out{};
     d3d12::MonoUi m_mono_ui{};
     // [GPU 29.10.2026] the shared periphery's eye images in one pass each (instead of WideUpscale + FoveaComposite + MonoUi),
     // and where the wide view has GUI (so the pass skips the interface work elsewhere)
     d3d12::EyeCompose m_eye_compose{};
     d3d12::GuiMap m_gui_map{};
+    d3d12::GuiMap m_gui_map_r{}; // [FOUR VIEWS fix185] the right eye's own wide view
     bool m_ui_copies_refreshed{false}; // [UI COPIES 30.10.2026] the wide view's copies were cloned again for the current run
     // [ANCHOR HOLD 03.11.2026] the interface elements that take pixels to their own depth (item icon, item beams) by game
     // object, with the upscaler frame they were last listed in: one missing from a frame's lists keeps its place for a
@@ -623,8 +635,8 @@ private:
     std::array<bool, 2> m_qv_taa_valid{false, false};
     // [CALM fix100 20.11.2026] the calm light TAA of the shared wide view: its second history (swapped with the history,
     // m_qv_taa_cur[0]), the last frame it ran, and whether the last frame's periphery was made by it
-    std::array<ComPtr<ID3D12Resource>, 2> m_qv_calm_aux{};
-    int64_t m_qv_calm_frame{-10};
+    std::array<ComPtr<ID3D12Resource>, 4> m_qv_calm_aux{}; // ([FOUR VIEWS fix185] [2] / [3]: the right eye's own wide view)
+    std::array<int64_t, 2> m_qv_calm_frame{-10, -10};
     std::atomic<bool> m_periphery_calm{false};
     bool m_qv_calm_failed{false};
     bool ensure_qv_taa(ID3D12Device* device, uint32_t w, uint32_t h);
@@ -656,10 +668,11 @@ private:
     // jitter (on_scene_layer_update), like m_super_scale_now.
     d3d12::SuperTAA m_super_taa_wide{};
     bool m_super_wide_failed{false};
-    std::array<ComPtr<ID3D12Resource>, 2> m_qv_wide_super{};
+    // ([FOUR VIEWS fix185] [2] / [3]: the same for the right eye's own wide view)
+    std::array<ComPtr<ID3D12Resource>, 4> m_qv_wide_super{};
     std::array<ComPtr<ID3D12Resource>, 2> m_qv_mono_eye_wide2{};
-    int64_t m_qv_wide_staa_frame{-10};
-    uint32_t m_qv_wide_staa_ss{0};
+    std::array<int64_t, 2> m_qv_wide_staa_frame{-10, -10}; // (per wide view)
+    std::array<uint32_t, 2> m_qv_wide_staa_ss{0, 0};
     uint32_t m_periphery_ss{1};
     bool m_periphery_linear{false};
     std::atomic<uint32_t> m_super_wide_now{0};
@@ -667,7 +680,7 @@ private:
     std::atomic<uint32_t> m_periphery_why{0};     // ... and why the light TAA when the other was asked for (PeripheryWhy)
     uint32_t m_periphery_logged{~0u};
     // the supersampling TAA's pass on the shared wide view: its image, or nullptr (the light TAA runs then)
-    ID3D12Resource* periphery_super_taa(ID3D12Device* device, ID3D12GraphicsCommandList* cmd, ID3D12Resource* color, ID3D12Resource* motion,
+    ID3D12Resource* periphery_super_taa(ID3D12Device* device, ID3D12GraphicsCommandList* cmd, uint32_t slot, ID3D12Resource* color, ID3D12Resource* motion,
         ID3D12Resource* depth, const quadview::Settings& settings, float jitter_x, float jitter_y);
     // [SUPER TAA 16.11.2026] Capture for the replay outside the game (FoveatedRendering: "Capture in 4 s"): consecutive
     // frames of the left fovea's pass exactly as stored, see d3d12::SuperTAACapture. Written to

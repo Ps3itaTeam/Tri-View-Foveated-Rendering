@@ -566,7 +566,8 @@ void VR::apply_quadview_inset(REManagedObject* camera, Matrix4x4f& projection, b
 
     // [MONO PERIPHERY] the GUI of a fovea layer is drawn with the eye's full projection: it is not composited with the
     // fovea image but taken from that layer as this eye's interface (see ui_capture)
-    if (gui_camera && is_mono_periphery()) {
+    // ([FOUR VIEWS fix185] four views: the same)
+    if (gui_camera) {
         return;
     }
 
@@ -746,7 +747,8 @@ void VR::on_camera_get_projection_matrix(REManagedObject* camera, Matrix4x4f* re
     if (is_using_multipass() && view_of_camera((const RECamera*)camera, view_eye, view_fovea) && view_eye >= 0) {
         // [STEREO FOVEA] the camera says which eye it renders (the pass counter alone cannot tell four layers apart
         // when the engine asks outside the layer update)
-        *result = get_projection_matrix((uint32_t)view_eye);
+        // [FOUR VIEWS fix185] an eye's own wide view: the frustum of both eyes, as the shared one
+        *result = get_projection_matrix(!view_fovea && is_wide_union() ? (uint32_t)CENTER_EYE : (uint32_t)view_eye);
     } else {
         *result = get_current_projection_matrix(false);
     }
@@ -1009,6 +1011,15 @@ void VR::ui_capture(void* render_context, sdk::renderer::RenderLayer* scene_laye
                 eye = i == 0 ? UI_CAPTURE_CENTRE : (int)i - 1;
             }
         }
+    } else if (is_four_views()) {
+        // [FOUR VIEWS fix185] the same with a wide view per eye: they -> [2] / [3], the fovea layers -> [0] / [1]
+        static constexpr int SLOTS[]{UI_CAPTURE_CENTRE, UI_CAPTURE_WIDE_RIGHT, 0, 1};
+
+        for (size_t i = 0; i < layers.size() && i < std::size(SLOTS); ++i) {
+            if ((sdk::renderer::RenderLayer*)layers[i] == scene_layer) {
+                eye = SLOTS[i];
+            }
+        }
     } else {
         for (size_t i = 0; i < layers.size() && i < 2; ++i) {
             if ((sdk::renderer::RenderLayer*)layers[i] == scene_layer) {
@@ -1166,7 +1177,7 @@ std::string VR::ui_capture_report() {
         order = !m_ui_order_last.empty() ? m_ui_order_last : m_ui_order;
     }
 
-    static constexpr const char* NAMES[]{"L", "R", "wide"};
+    static constexpr const char* NAMES[]{"L", "R", "wide", "wide R"};
     std::string out = std::format("order of the copies in a frame \"{}\" (H = without GUI, F = with GUI; 0 = left fovea, 1 = right fovea, 2 = wide view)",
         order.empty() ? "-" : order);
 
@@ -1252,6 +1263,18 @@ bool VR::is_quadview_inset_layer(void* scene_layer) const {
     bool fovea = false;
 
     return view_of_camera(((sdk::renderer::layer::Scene*)scene_layer)->get_main_camera_if_possible(), eye, fovea) && fovea;
+}
+
+// [FOUR VIEWS fix185] true for the scene layer of every view but the main camera's while the quad view runs
+bool VR::is_quadview_clone_layer(void* scene_layer) const {
+    if (scene_layer == nullptr || !is_quadview_requested()) {
+        return false;
+    }
+
+    int32_t eye = -1;
+    bool fovea = false;
+    const auto camera = ((sdk::renderer::layer::Scene*)scene_layer)->get_main_camera_if_possible();
+    return view_of_camera(camera, eye, fovea) && (fovea || (is_four_views() && quadview::State::get().engaged() && eye == 1));
 }
 
 bool VR::on_pre_overlay_layer_draw(sdk::renderer::layer::Overlay* layer, void* render_ctx) {
@@ -1701,7 +1724,7 @@ std::string VR::layer_trace_frame_header(int render_frame) {
     o += std::format("    GUI projection requests since the last traced frame: pass 0 (left) {}, pass 1 (right) {}, pass 2 (centre) {}",
         m_gui_proj_calls[0].exchange(0), m_gui_proj_calls[1].exchange(0), m_gui_proj_calls[2].exchange(0));
 
-    if (is_mono_periphery()) {
+    if (is_stereo_fovea()) {
         const auto f = quadview::State::get().frusta();
         o += std::format(" | frusta (tan): eye L x {:.3f}..{:.3f} y {:.3f}..{:.3f}, eye R x {:.3f}..{:.3f}, wide x {:.3f}..{:.3f} y {:.3f}..{:.3f} | eye offsets x L {:+.4f} R {:+.4f} m",
             f.eye_l[0], f.eye_r[0], f.eye_b[0], f.eye_t[0], f.eye_l[1], f.eye_r[1], f.wide_l, f.wide_r, f.wide_b, f.wide_t, f.eye_x[0], f.eye_x[1]);
@@ -1908,6 +1931,7 @@ bool VR::on_pre_scene_layer_update(sdk::renderer::layer::Scene* layer, void* ren
 
         if (layer_camera != nullptr && view_of_camera(layer_camera, eye, fovea)) {
             m_multipass.pass = (uint32_t)eye; // the view matrix hook has no camera to go by: the pass says the eye
+            m_multipass.wide = !fovea && is_wide_union(); // [FOUR VIEWS fix185]
             t_layer_eye = eye;
         } else {
             return true; // dont care
@@ -3281,7 +3305,9 @@ void VR::update_camera() {
         // [MONO PERIPHERY] the shared wide view's camera gets the FOV / aspect of its wider (union) frustum
         int32_t view_eye = -1;
         bool view_fovea = false;
-        const bool center_view = is_using_multipass() && view_of_camera(camera, view_eye, view_fovea) && view_eye == CENTER_EYE;
+        // ([FOUR VIEWS fix185] and so do the two eyes' own wide views)
+        const bool center_view = is_using_multipass() && view_of_camera(camera, view_eye, view_fovea) &&
+                                 (view_eye == CENTER_EYE || (!view_fovea && is_wide_union()));
         auto projection_matrix = is_using_multipass() ? get_projection_matrix(center_view ? (uint32_t)CENTER_EYE : 0u) : get_current_projection_matrix(true);
 
         // Steps towards getting lens flares and volumetric lighting working
@@ -4524,7 +4550,9 @@ Matrix4x4f VR::get_current_eye_transform(bool flip) {
     // shift between those viewpoints at the item's distance (~9.5 px at ~4 m, in both eyes at once; video of 27.10.2026
     // 22:01:35, frames 0, 2, 9, 12, 15). With the shared periphery game logic now always gets the head, between the eyes,
     // which is where the shared wide view is rendered from.
-    if (is_mono_periphery() && quadview::State::get().engaged()) {
+    // [FOUR VIEWS fix185] With four views too: names and markers stand where they stand with three, whichever eye's view the
+    // render side is at.
+    if (is_wide_union()) {
         auto& qs = quadview::State::get();
 #if REVR_RELEASE
         constexpr int mode = 2; // [RELEASE SWITCH fix139] "Head's view for game logic": its third variant, fixed
@@ -4761,8 +4789,8 @@ Matrix4x4f VR::get_current_projection_matrix(bool flip) {
         return glm::identity<Matrix4x4f>();
     }
 
-    // [MONO PERIPHERY] the shared wide view
-    if (is_using_multipass() && m_multipass.pass == (uint32_t)CENTER_EYE) {
+    // [MONO PERIPHERY] the shared wide view ([FOUR VIEWS fix185] or an eye's own one)
+    if (is_using_multipass() && (m_multipass.pass == (uint32_t)CENTER_EYE || (m_multipass.wide && is_wide_union()))) {
         return get_union_projection_matrix();
     }
 
@@ -6563,7 +6591,8 @@ bool VR::on_pre_gui_draw_element(REComponent* gui_element, void* primitive_conte
                         // [MONO UI] where this element ended up: anchored at something in the world (fix_2d_position) or
                         // a panel in front of the head. A panel at another distance than the 2D UI distance (reticle,
                         // full-screen filters at 5 m) is kept as anchored too: its content sits at its centre.
-                        if (is_mono_periphery()) {
+                        // ([FOUR VIEWS fix185] four views need no depths, but the interface's own motion)
+                        if (is_stereo_fovea()) {
                             quadview::GuiAnchor a{};
                             a.pos[0] = gui_matrix[3].x;
                             a.pos[1] = gui_matrix[3].y;
@@ -6586,7 +6615,7 @@ bool VR::on_pre_gui_draw_element(REComponent* gui_element, void* primitive_conte
                         }
                     }
                 }
-            } else if (is_mono_periphery()) {
+            } else if (is_stereo_fovea()) {
                 // [ITEM BEAMS 03.11.2026] The game's own world elements (ViewType World, not moved above) are drawn by every
                 // scene layer at their place in the world. The green beam over an item (Gui_ui2130, one element per item;
                 // notes of 25.10.2026) is one: outside the fovea the wide view's copy of it has to reach each eye at the
@@ -6817,7 +6846,7 @@ void VR::on_pre_begin_rendering(void* entry) {
     }
 
     // [MONO PERIPHERY] geometry of this frame for the periphery reprojection (zoom can change the projections)
-    if (is_mono_periphery()) {
+    if (is_stereo_fovea()) {
         publish_frusta();
     }
 

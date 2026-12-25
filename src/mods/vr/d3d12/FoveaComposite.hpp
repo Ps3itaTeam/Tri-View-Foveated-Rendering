@@ -897,6 +897,9 @@ struct EyeCompose {
         bool fovea_backdrop{true};
         float fovea_jitter[2]{0.0f, 0.0f};
         float wide_jitter[2]{0.0f, 0.0f};
+        // [FOUR VIEWS fix185 25.12.2026] only with set_crop(true): the part of the periphery image this eye shows (left, top,
+        // width, height in its texels)
+        float crop[4]{};
         // [GPU 30.10.2026] test variants of the same image: the exposure gain made in every group (as before 30.10, groups
         // of 16 x 16), groups of 16 x 8, 8 x 8, 32 x 16, 32 x 32 or 16 x 16 pixels. Current (31.10.2026): the gain made
         // once per eye before the pass, groups of 32 x 32 (16 x 16 when the periphery is too dense for their taps).
@@ -913,6 +916,11 @@ struct EyeCompose {
 
     // compiles the passes on the first call; false = not usable (the separate passes are used instead)
     bool ready(ID3D12Device* device) { return setup(device); }
+    // [FOUR VIEWS fix185 25.12.2026] The periphery image holds more than the eye shows (with four views each eye's wide view has
+    // the frustum of both eyes): the pass reads the part Params::crop names straight from it, no copy and no second
+    // resampling in between. Before the first ready / dispatch (after reset): it decides which texts are made.
+    void set_crop(bool crop) { m_crop = crop; }
+    bool crop() const { return m_crop; }
     // [PERIPHERY 2X fix80 17.11.2026] the pass with 16 x 16 groups made ahead: a periphery image denser than 12 pixels per
     // 34 of the eye image (the supersampling TAA's image of twice the wide view's size) does not fit the 32 x 32 groups'
     // taps and gets it (see dispatch); compiled on its first frame it would hold that frame for its compilation
@@ -1053,6 +1061,7 @@ private:
     uint32_t m_descriptor_size{0};
     uint32_t m_ring{0};
     bool m_fovea_drawn{false};
+    bool m_crop{false}; // [FOUR VIEWS fix185] (kept by reset)
     bool m_failed{false};
     const char* m_last_error{""};
 };

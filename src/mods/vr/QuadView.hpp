@@ -858,7 +858,8 @@ struct Settings {
     bool light_add_only{false};
     bool light_auto{false}; // [AUTO LIGHT 14.11.2026] (debug test) see FoveaComposite::Params::light_auto
     // [MONO PERIPHERY 27.10.2026] the periphery of both eyes from ONE wide view rendered between the eyes and reprojected
-    // to each eye with its depth (three scene layers); off = one wide view per eye (four), for comparison
+    // to each eye with its depth (three scene layers); off = one wide view per eye (four)
+    // [FOUR VIEWS fix185 25.12.2026] off is the option "Four views": no longer a comparison but a mode of its own
     bool mono_periphery{true};
     // [HOLES 02.11.2026] the gaps of the shared periphery beside near things (arms, hands, weapon: background no view saw)
     // filled with the background beside them moved over by the gap's width, which stays with the background when the arm
@@ -1081,16 +1082,18 @@ public:
     // requested = the user wants quad view AND multipass + HMD + D3D12 + upscaler are available.
     void set_request(bool requested, const Settings& s) {
         std::scoped_lock _{m_mutex};
+        const bool mono = s.mono_periphery || m_no_four_views != FOUR_OK; // [FOUR VIEWS fix185]
 
         const bool reinit = requested != m_requested.load() || s.fraction != m_settings.fraction || s.fovea_ratio != m_settings.fovea_ratio ||
-                            s.upscaler != m_settings.upscaler || s.mono_periphery != m_settings.mono_periphery ||
+                            s.upscaler != m_settings.upscaler || mono != m_settings.mono_periphery ||
                             s.fsr_direct != m_settings.fsr_direct || s.fsr_one_pass != m_settings.fsr_one_pass ||
                             s.fsr_auto_exposure != m_settings.fsr_auto_exposure || s.fsr_model != m_settings.fsr_model ||
                             s.fovea_supersample != m_settings.fovea_supersample;
 
         m_settings = s;
+        m_settings.mono_periphery = mono;
         m_requested = requested;
-        m_mono_periphery = s.mono_periphery;
+        m_mono_periphery = mono;
 
         if (reinit) {
             ++m_generation;
@@ -1108,6 +1111,45 @@ public:
     // [MONO PERIPHERY] the wanted periphery of the multipass quad view (no lock: read in the camera hooks)
     bool mono_periphery() const { return m_mono_periphery.load(); }
     uint32_t generation() const { return m_generation.load(); }
+
+    // [FOUR VIEWS fix185] three views from here on although four are asked for. FOUR_FAILED: a pass they cannot do without could
+    // not be made (this session). FOUR_RAY_TRACING: the game's ray tracing is on and the clones have none (its option is off,
+    // CameraDuplicator::sync_clone_ray_tracing): the right eye's wide view would be without the lights and reflections the
+    // left one has. That one until the player changes one of the two options (allow_four_views), not until the game
+    // switches its ray tracing off: it does that in every menu, and each change sets the views up again.
+    enum FourViewsOff : int { FOUR_OK = 0, FOUR_FAILED = 1, FOUR_RAY_TRACING = 2 };
+
+    void no_four_views(FourViewsOff why = FOUR_FAILED) {
+        std::scoped_lock _{m_mutex};
+
+        if (m_no_four_views != FOUR_OK) {
+            return;
+        }
+
+        m_no_four_views = why;
+        m_settings.mono_periphery = true;
+        m_mono_periphery = true;
+        ++m_generation;
+        m_layout = Layout{};
+        m_have_rect[0] = m_have_rect[1] = false;
+        clear_frame_rects();
+        m_inset_serial.fetch_add(1, std::memory_order_relaxed);
+        update_engaged();
+    }
+
+    // (the next set_request sets them up again)
+    void allow_four_views() {
+        std::scoped_lock _{m_mutex};
+
+        if (m_no_four_views == FOUR_RAY_TRACING) {
+            m_no_four_views = FOUR_OK;
+        }
+    }
+
+    FourViewsOff four_views_off() const {
+        std::scoped_lock _{m_mutex};
+        return m_no_four_views;
+    }
 
     // TemporalUpscaler: the upscaler instances for `generation` could not be created. Quad view stays off until
     // the settings change (or the mode is switched off and on).
@@ -1982,6 +2024,7 @@ private:
     bool m_have_rect[2]{};
     Frusta m_frusta{};
     std::atomic<bool> m_mono_periphery{true};
+    FourViewsOff m_no_four_views{FOUR_OK}; // [FOUR VIEWS fix185] under m_mutex
     std::vector<GuiAnchor> m_gui_anchors{};
     std::vector<GuiAnchor> m_gui_anchors_done{};
     uint64_t m_gui_frame{~0ull};
@@ -2020,7 +2063,8 @@ private:
         const float dt = std::clamp(std::chrono::duration<float>(now - m_side_time).count(), 0.0f, 0.034f);
         m_side_time = now;
 
-        const bool on = scope_eye_view.load(std::memory_order_relaxed);
+        // ([FOUR VIEWS fix185] each eye has a wide view of its own then: nothing to move)
+        const bool on = scope_eye_view.load(std::memory_order_relaxed) && m_mono_periphery.load(std::memory_order_relaxed);
         const float reach = scope_eye_distance.load(std::memory_order_relaxed);
         const auto held = [&](int e, float distance, float axis) {
             const auto& h = m_held[e];

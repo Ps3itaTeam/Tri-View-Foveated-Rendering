@@ -7757,6 +7757,10 @@ cbuffer Params : register(b0) {
     float4 g_post2;        // [EDGE SOFTEN 11.11.2026] flag 256: edge softening weight (0 = off), edge threshold
     float4 g_ui_jit;       // [MENUS fix81] this frame's jitter as a UV offset: xy the fovea view's, zw the wide view's (the
                            // engine draws the interface with the frame's jitter: an image read at uv + offset stands still)
+#ifdef PER_CROP
+    float4 g_crop;         // [FOUR VIEWS fix185] the eye image's part of g_per: xy its left top corner, zw its texels per eye
+                           // pixel (the wide view of one eye has the frustum of both, see EyeCompose::set_crop)
+#endif
 };
 
 // [EDGE SOFTEN 11.11.2026] 1 on high-contrast edges (luma range of a pixel and its 4 neighbours from t up, full at t + 0.1),
@@ -7801,8 +7805,13 @@ float4 cr_weights(float t) {
 }
 
 // periphery position of an eye pixel's column / row (as WideUpscale computes it)
+#ifdef PER_CROP
+float src_x(int x) { return (float(x) + 0.5) * g_crop.z + g_crop.x - 0.5; }
+float src_y(int y) { return (float(y) + 0.5) * g_crop.w + g_crop.y - 0.5; }
+#else
 float src_x(int x) { return (float(x) + 0.5) * float(g_per_size.x) / float(g_out_size.x) - 0.5; }
 float src_y(int y) { return (float(y) + 0.5) * float(g_per_size.y) / float(g_out_size.y) - 0.5; }
+#endif
 
 // the enlarged periphery at eye pixel q, read from the texture (when the tile does not fit in shared memory)
 float3 periphery_direct(int2 q) {
@@ -8833,7 +8842,11 @@ void blocks(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_G
             }
 
             // the periphery: its position in the eye image as a fraction is its position in the periphery image
+#ifdef PER_CROP
+            const float4 pa = g_per.SampleLevel(g_lin, ((float2(g_rect_pos) + c) * g_crop.zw + g_crop.xy) / float2(g_per_size), 0);
+#else
             const float4 pa = g_per.SampleLevel(g_lin, (float2(g_rect_pos) + c) / float2(g_out_size), 0);
+#endif
             float3 p = pa.rgb;
             ss += ((g_flags & 2097152) != 0 ? saturate(pa.a) : 1.0) * n;
             // [HOLES 15.11.2026] the periphery's gaps (alpha 0: background the wide view saw beside a near object, or the
@@ -10381,8 +10394,9 @@ struct EyeComposeConstants {
     float anchor_ext[MonoUi::MAX_ANCHORS][4]; // [ITEM BEAMS 03.11.2026] reach across, above, below, 1 = item beam
     float post2[4]; // [EDGE SOFTEN 11.11.2026] edge softening weight, edge threshold, -, -
     float ui_jit[4]; // [MENUS fix81] the frame's jitter as a UV offset: the fovea view's (x, y), the wide view's (z, w)
+    float crop[4];   // [FOUR VIEWS fix185] (read by the texts with PER_CROP) the eye's part of the periphery image
 };
-static_assert(sizeof(EyeComposeConstants) == 736, "matches the HLSL cbuffer");
+static_assert(sizeof(EyeComposeConstants) == 752, "matches the HLSL cbuffer");
 static_assert(sizeof(EyeComposeConstants) <= 768, "fits a constant buffer slot (EyeCompose::CB_SLOT_SIZE)");
 } // namespace
 
@@ -10858,7 +10872,12 @@ bool EyeCompose::setup(ID3D12Device* device) {
 
     // [GPU 30.10.2026] the curve table read from the texture: the copy in shared memory (round 3) was slower on the PC
     // [GPU 31.10.2026] groups of 32 x 32 pixels, one per thread (test of 31.10: 0.346 against 0.390 ms per eye with 16 x 16)
-    const D3D_SHADER_MACRO tile_32x32[]{{"TSX", "32"}, {"TSY", "32"}, {nullptr, nullptr}};
+    // [FOUR VIEWS fix185] m_crop: the texts that read the periphery (these, measure and blocks) with PER_CROP
+    const D3D_SHADER_MACRO tile_32x32_whole[]{{"TSX", "32"}, {"TSY", "32"}, {nullptr, nullptr}};
+    const D3D_SHADER_MACRO tile_32x32_crop[]{{"TSX", "32"}, {"TSY", "32"}, {"PER_CROP", "1"}, {nullptr, nullptr}};
+    const D3D_SHADER_MACRO crop_alone[]{{"PER_CROP", "1"}, {nullptr, nullptr}};
+    const D3D_SHADER_MACRO* const tile_32x32 = m_crop ? tile_32x32_crop : tile_32x32_whole;
+    const D3D_SHADER_MACRO* const per_defines = m_crop ? crop_alone : nullptr;
 
     if (FAILED(compile_cached(EYE_COMPOSE_SHADER, sizeof(EYE_COMPOSE_SHADER) - 1, "EyeCompose", tile_32x32, nullptr, "main", "cs_5_0", 0, 0, &shader, &errors))) {
         REVR_LOG(spdlog::error("[EyeCompose] shader compile failed: {}", errors != nullptr ? (const char*)errors->GetBufferPointer() : "?"));
@@ -10868,7 +10887,7 @@ bool EyeCompose::setup(ID3D12Device* device) {
 
     errors.Reset();
 
-    if (FAILED(compile_cached(EYE_COMPOSE_SHADER, sizeof(EYE_COMPOSE_SHADER) - 1, "EyeCompose", nullptr, nullptr, "measure", "cs_5_0", 0, 0, &measure_shader,
+    if (FAILED(compile_cached(EYE_COMPOSE_SHADER, sizeof(EYE_COMPOSE_SHADER) - 1, "EyeCompose", per_defines, nullptr, "measure", "cs_5_0", 0, 0, &measure_shader,
             &errors))) {
         REVR_LOG(spdlog::error("[EyeCompose] measure shader compile failed: {}", errors != nullptr ? (const char*)errors->GetBufferPointer() : "?"));
         m_last_error = "shader compile failed";
@@ -10892,7 +10911,9 @@ bool EyeCompose::setup(ID3D12Device* device) {
              {"light_blur", &light_blur_shader}}) {
         errors.Reset();
 
-        if (blocks_compiled && FAILED(compile_cached(EYE_COMPOSE_SHADER, sizeof(EYE_COMPOSE_SHADER) - 1, "EyeCompose", nullptr, nullptr, entry, "cs_5_0", 0, 0,
+        const auto* const entry_defines = std::strcmp(entry, "blocks") == 0 ? per_defines : nullptr; // (the other two do not read the periphery)
+
+        if (blocks_compiled && FAILED(compile_cached(EYE_COMPOSE_SHADER, sizeof(EYE_COMPOSE_SHADER) - 1, "EyeCompose", entry_defines, nullptr, entry, "cs_5_0", 0, 0,
                                    blob->GetAddressOf(), &errors))) {
             REVR_LOG(spdlog::error("[EyeCompose] {} shader compile failed (tone table and large-scale light off): {}", entry,
                 errors != nullptr ? (const char*)errors->GetBufferPointer() : "?"));
@@ -11185,7 +11206,8 @@ std::array<std::atomic<int>, (size_t)EyeCompose::Params::Variant::Count> s_test_
 
 // [fix108 20.11.2026] the macros of one text of the eye pass: the variant's own, then TILE_BITS (bits >= 1) and UI_NEVER
 // (bits 2) or UI_LOOP (bits 3). The arrays are static: precompile_tests hands the list to another thread.
-std::vector<D3D_SHADER_MACRO> eye_pass_defines(EyeCompose::Params::Variant v, int bits) {
+// ([FOUR VIEWS fix185] crop: PER_CROP last)
+std::vector<D3D_SHADER_MACRO> eye_pass_defines(EyeCompose::Params::Variant v, int bits, bool crop) {
     static const D3D_SHADER_MACRO gain_per_group[]{{"GAIN_PER_GROUP", "1"}, {nullptr, nullptr}};
     static const D3D_SHADER_MACRO tile_16x8[]{{"TSX", "16"}, {"TSY", "8"}, {nullptr, nullptr}};
     static const D3D_SHADER_MACRO tile_8x8[]{{"TSX", "8"}, {"TSY", "8"}, {nullptr, nullptr}};
@@ -11258,6 +11280,10 @@ std::vector<D3D_SHADER_MACRO> eye_pass_defines(EyeCompose::Params::Variant v, in
         list.push_back({"MARKED_DIRECT", "1"});
     }
 
+    if (crop) {
+        list.push_back({"PER_CROP", "1"});
+    }
+
     list.push_back({nullptr, nullptr});
     return list;
 }
@@ -11274,10 +11300,11 @@ std::vector<D3D_SHADER_MACRO> eye_pass_defines(EyeCompose::Params::Variant v, in
 // them itself: the pass falls back to the one with its own tile test (the same picture, a little slower) until they
 // are ready.
 namespace {
-std::atomic<int> s_other_texts{0};    // 0 not started, 1 compiling, 2 ready, 3 failed
-std::atomic<int> s_other_variant{-1}; // the variant whose texts that thread compiles
+// ([FOUR VIEWS fix185] [1]: the texts with PER_CROP)
+std::atomic<int> s_other_texts[2]{0, 0};     // 0 not started, 1 compiling, 2 ready, 3 failed
+std::atomic<int> s_other_variant[2]{-1, -1}; // the variant whose texts that thread compiles
 
-void precompile_other_variant(EyeCompose::Params::Variant used) {
+void precompile_other_variant(EyeCompose::Params::Variant used, bool crop) {
     using V = EyeCompose::Params::Variant;
 
     if (used != V::Current && used != V::Tile16x16) {
@@ -11286,14 +11313,14 @@ void precompile_other_variant(EyeCompose::Params::Variant used) {
 
     int expected = 0;
 
-    if (!s_other_texts.compare_exchange_strong(expected, 1)) {
+    if (!s_other_texts[crop ? 1 : 0].compare_exchange_strong(expected, 1)) {
         return;
     }
 
     const V other = used == V::Current ? V::Tile16x16 : V::Current;
-    s_other_variant.store((int)other);
+    s_other_variant[crop ? 1 : 0].store((int)other);
 
-    std::thread([other] {
+    std::thread([other, crop] {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
 #if !REVR_RELEASE // [RELEASE SWITCH fix141] for the log only
         const auto t0 = std::chrono::steady_clock::now();
@@ -11303,7 +11330,7 @@ void precompile_other_variant(EyeCompose::Params::Variant used) {
         // (what EyeCompose::dispatch asks for on the build's path: the first pass, the marked tiles' text and the one in
         // use, the HUD over the stored pixels, the pass with the tiles' bits; the test of 22.11.2026 compiled four)
         for (const int bits : {2, 4, 7, 12, 1}) {
-            const auto list = eye_pass_defines(other, bits);
+            const auto list = eye_pass_defines(other, bits, crop);
             ComPtr<ID3DBlob> shader{};
             ComPtr<ID3DBlob> errors{};
             ok = SUCCEEDED(compile_cached(EYE_COMPOSE_SHADER, sizeof(EYE_COMPOSE_SHADER) - 1, "EyeCompose", list.data(), nullptr, "main", "cs_5_0", 0, 0, &shader, &errors)) && ok;
@@ -11311,7 +11338,7 @@ void precompile_other_variant(EyeCompose::Params::Variant used) {
 
         REVR_LOG(spdlog::info("[EyeCompose] the pass's texts for the other periphery size (variant {}) are ready ahead of use after {:.1f} s: {}", (int)other,
             std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), ok ? "ok" : "one failed (it is compiled when asked for)"));
-        s_other_texts.store(ok ? 2 : 3);
+        s_other_texts[crop ? 1 : 0].store(ok ? 2 : 3);
     }).detach();
 }
 } // namespace
@@ -11346,7 +11373,7 @@ void EyeCompose::precompile_tests(Params::Variant v) {
 #if !REVR_RELEASE // [RELEASE SWITCH fix141] for the log only
             const auto t0 = std::chrono::steady_clock::now();
 #endif
-            const auto list = eye_pass_defines(v, bits);
+            const auto list = eye_pass_defines(v, bits, false); // (the GPU test runs with three views only)
             ComPtr<ID3DBlob> shader{};
             ComPtr<ID3DBlob> errors{};
             const HRESULT hr = compile_cached(EYE_COMPOSE_SHADER, sizeof(EYE_COMPOSE_SHADER) - 1, "EyeCompose", list.data(), nullptr, "main", "cs_5_0", 0, 0, &shader, &errors);
@@ -11371,12 +11398,23 @@ void eye_compose_generator_texts() {
     const D3D_SHADER_MACRO tile_entry[]{{"TILE_PASS_ENTRY", "1"}, {nullptr, nullptr}};
     compile_cached(EYE_COMPOSE_SHADER, sizeof(EYE_COMPOSE_SHADER) - 1, "EyeCompose", tile_entry, nullptr, "ui_tiles", "cs_5_0", 0, 0, &blob, &errors);
 
-    for (const auto v : {EyeCompose::Params::Variant::Current, EyeCompose::Params::Variant::Tile16x16}) {
-        for (const int bits : {0, 1, 2, 4, 7, 12}) {
-            const auto list = eye_pass_defines(v, bits);
-            blob.Reset();
-            errors.Reset();
-            compile_cached(EYE_COMPOSE_SHADER, sizeof(EYE_COMPOSE_SHADER) - 1, "EyeCompose", list.data(), nullptr, "main", "cs_5_0", 0, 0, &blob, &errors);
+    // ([FOUR VIEWS fix185] and all of them once more with PER_CROP, with the two other entries that read the periphery)
+    const D3D_SHADER_MACRO crop_alone[]{{"PER_CROP", "1"}, {nullptr, nullptr}};
+
+    for (const char* entry : {"measure", "blocks"}) {
+        blob.Reset();
+        errors.Reset();
+        compile_cached(EYE_COMPOSE_SHADER, sizeof(EYE_COMPOSE_SHADER) - 1, "EyeCompose", crop_alone, nullptr, entry, "cs_5_0", 0, 0, &blob, &errors);
+    }
+
+    for (const bool crop : {false, true}) {
+        for (const auto v : {EyeCompose::Params::Variant::Current, EyeCompose::Params::Variant::Tile16x16}) {
+            for (const int bits : {0, 1, 2, 4, 7, 12}) {
+                const auto list = eye_pass_defines(v, bits, crop);
+                blob.Reset();
+                errors.Reset();
+                compile_cached(EYE_COMPOSE_SHADER, sizeof(EYE_COMPOSE_SHADER) - 1, "EyeCompose", list.data(), nullptr, "main", "cs_5_0", 0, 0, &blob, &errors);
+            }
         }
     }
 }
@@ -11422,11 +11460,11 @@ ID3D12PipelineState* EyeCompose::variant_pso(ID3D12Device* device, Params::Varia
     }
 
     // [fix129] the other periphery size's texts are being compiled by their own thread: never here meanwhile
-    if (tile_bits && (int)v == s_other_variant.load() && s_other_texts.load() == 1) {
+    if (tile_bits && (int)v == s_other_variant[m_crop ? 1 : 0].load() && s_other_texts[m_crop ? 1 : 0].load() == 1) {
         return nullptr;
     }
 
-    const auto list = eye_pass_defines(v, bits);
+    const auto list = eye_pass_defines(v, bits, m_crop);
     const D3D_SHADER_MACRO* defines = list.data();
 
     ComPtr<ID3DBlob> shader{};
@@ -11599,6 +11637,23 @@ bool EyeCompose::dispatch(ID3D12Device* device, ID3D12GraphicsCommandList* cmd, 
     k.out_h = out_h;
     k.per_w = (uint32_t)pdesc.Width;
     k.per_h = pdesc.Height;
+
+    // [FOUR VIEWS fix185] the eye image's part of the periphery image (its texels per eye pixel decide the groups' size below)
+    const float part_w = m_crop ? p.crop[2] : (float)pdesc.Width;
+    const float part_h = m_crop ? p.crop[3] : (float)pdesc.Height;
+
+    if (m_crop) {
+        if (!(part_w >= 1.0f) || !(part_h >= 1.0f)) {
+            m_last_error = "no part of the periphery image given";
+            return false;
+        }
+
+        k.crop[0] = p.crop[0];
+        k.crop[1] = p.crop[1];
+        k.crop[2] = part_w / (float)out_w;
+        k.crop[3] = part_h / (float)out_h;
+    }
+
     k.flags = (centre_ok ? 1u : 0u) | (fovea_ui_ok || inside ? 2u : 0u) | (p.ui.debug_tint ? 4u : 0u) |
               (centre_ok && is_srgb(srv_format_for(centre_color->GetDesc().Format)) ? 8u : 0u) |
               (fovea_ui_ok && is_srgb(srv_format_for(fovea_color->GetDesc().Format)) ? 16u : 0u) | (p.ui.curve != nullptr ? 32u : 0u) |
@@ -11671,7 +11726,8 @@ bool EyeCompose::dispatch(ID3D12Device* device, ID3D12GraphicsCommandList* cmd, 
     if (in_blocks && used == Params::Variant::GainPerGroup) {
         used = Params::Variant::Current;
     }
-    const bool big_fits = (uint64_t)pdesc.Width * 34 <= (uint64_t)out_w * 12 && (uint64_t)pdesc.Height * 34 <= (uint64_t)out_h * 12;
+    const bool big_fits = m_crop ? part_w * 34.0f <= (float)out_w * 12.0f && part_h * 34.0f <= (float)out_h * 12.0f
+                                 : (uint64_t)pdesc.Width * 34 <= (uint64_t)out_w * 12 && (uint64_t)pdesc.Height * 34 <= (uint64_t)out_h * 12;
     const bool is_32 = used == Params::Variant::Current || used == Params::Variant::Before1031 || used == Params::Variant::SelectTests ||
                        used == Params::Variant::Prev2251 || used == Params::Variant::Prev1101;
 
@@ -11686,7 +11742,7 @@ bool EyeCompose::dispatch(ID3D12Device* device, ID3D12GraphicsCommandList* cmd, 
         pso = m_pso.Get();
     }
 
-    precompile_other_variant(used); // [fix129] once: the other group size's texts ahead of the GPU guard's steps
+    precompile_other_variant(used, m_crop); // [fix129] once: the other group size's texts ahead of the GPU guard's steps
 
     if (p.prepare_tests) { // [fix108] the GPU test is counting down or running
         precompile_tests(used);

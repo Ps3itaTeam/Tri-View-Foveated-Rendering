@@ -27,7 +27,7 @@ TRI-VIEW is like **quad views** foveated rendering, but it uses **3 views instea
 - **One wide view, shared by both eyes:** the area outside the middle, drawn at lower quality.
 - **Two small sharp views, one per eye:** the area you look at, drawn at full quality.
 
-Drawing one view fewer saves both CPU and GPU time. The sharp area can stay in the middle of the lens (**Fixed foveated rendering**) or follow your eyes (**eye-tracked foveated rendering**).
+Drawing one view fewer saves both CPU and GPU time. If your PC has power to spare, you can also choose [4 views](#3-views-or-4-views). The sharp area can stay in the middle of the lens (**Fixed foveated rendering**) or follow your eyes (**eye-tracked foveated rendering**).
 
 ### A word of warning
 
@@ -54,6 +54,7 @@ Claude is great at writing code, but much less good at solving problems or comin
 ## Features
 
 - **TRI-VIEW Foveated Rendering:** fixed, or following your eyes with eye tracking.
+- **Optional 4-view mode:** a wide view for each eye, for those who have power to spare (see [3 views or 4 views](#3-views-or-4-views)).
 - **Both eyes see the same image:** no more shadows, leaves, bushes or other objects that show up in only one eye, and no more brightness difference between the two eyes.
 - **A new anti-aliasing:** a supersampling TAA made for VR, for both the sharp area and the area around it.
 - **Automatic GPU relief:** when the GPU needs more than a frame time you choose, the anti-aliasing is lowered a little, step by step, and goes back up when there is room again.
@@ -157,6 +158,7 @@ The mod comes already configured. Depending on your headset and PC, try these op
 | Option | Default | What to do |
 |---|---|---|
 | **Sharp area position** | Fixed | Choose **Follows your eyes (eye tracking)** if your headset has eye tracking (see [Eye tracking](#eye-tracking)). |
+| **Number of views** | 3 views | **4 views** is more exact next to your arms and weapon, but heavier (see [3 views or 4 views](#3-views-or-4-views)). |
 | **Sharp area size** | 0.28 | How much of the view is sharp (0.20–0.60). **Lower = faster**, but the image gets softer sooner away from the middle. With eye tracking you can usually go smaller than in Fixed mode. |
 | **Sharp area upscaling** | 1.0 | 1.0 draws the sharp area at full resolution (best image). **Higher = faster but softer**, up to 1.6. |
 | **Sharp area anti-aliasing** | 2x | **1x** is lighter, and a little softer when you move. |
@@ -165,6 +167,20 @@ The mod comes already configured. Depending on your headset and PC, try these op
 
 > [!IMPORTANT]
 > **After changing "Sharp area size", wait 10–15 seconds before judging the result.** Whether you raise or lower it, the FPS drops right after the change. This is normal: the game needs a few seconds to settle, then it gradually runs smoothly again.
+
+### 3 views or 4 views
+
+**Number of views** decides how the image outside the sharp area is made. The sharp area is the same with both.
+
+| | 3 views (default) | 4 views |
+|---|---|---|
+| **How it works** | The game draws the wide view once, and the mod fits it to each eye. | The game draws a wide view for each eye. |
+| **Good** | The fastest. Both eyes get the same shadows, leaves and other small details. | Next to your arms, hands and weapon you see the real scene, with the right depth. Nothing has to be filled in. |
+| **Not so good** | Next to your arms, hands and weapon a thin strip is missing from the shared view, so the mod fills it in. | More work for the CPU and the GPU, and more video memory. Small things like shadows or leaves can differ a little between the two eyes. |
+
+Start with 3 views. If you try 4 views and the FPS drop, go back to 3 views or make the sharp area smaller. After changing it, wait 10–15 seconds before judging the result.
+
+In RE2 and RE7, 4 views need the game's **ray tracing** turned off. With ray tracing on, the mod keeps using 3 views and says so in the menu.
 
 ### Using Fixed mode? Make the sharp area bigger
 
