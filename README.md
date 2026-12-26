@@ -212,6 +212,22 @@ Most of these are tuned for my setup. If something looks wrong or runs badly on 
 
 The **Status** line at the bottom of the page tells you whether TRI-VIEW is running. If it cannot start, a message says why.
 
+### How much FPS can you gain?
+
+> [!NOTE]
+> **The FPS numbers below are only theoretical. They have not been verified:** TRI-VIEW and the old multipass rendering have never been measured side by side. They are estimated for RE4 on my PC (RX 7900 XTX, Ryzen 7 7800X3D, PS VR2 at 3400×3468). Your results will change with the game, your hardware and your settings.
+
+With the default sharp area size (0.28) and 3 views, the game draws about **85% fewer pixels** than at full resolution, while the sharp area stays at full resolution.
+
+| Compared to the old multipass rendering at… | Pixels drawn | Theoretical FPS gain, when the GPU is the limit |
+|---|---|---|
+| **Native resolution** | about 85% fewer | about 100–150% |
+| **FSR/DLSS Quality** | about 66% fewer | about 40–50% |
+| **FSR/DLSS Performance** | about 40% fewer | about 0–10%, but a much sharper image where you look |
+
+- If the **CPU** is the limit, the gain can be small or none: TRI-VIEW prepares 3 views instead of 2 (see [CPU limited?](#cpu-limited)).
+- Your headset caps the FPS at its refresh rate, so you may simply go from 45 FPS with reprojection to a steady 90.
+
 ### CPU limited?
 
 In some cases you can be limited by the **CPU** rather than the GPU, especially in **RE4** with a less powerful CPU. RE4 VR is heavy on the CPU, and scenes with many enemies are the worst. On a Ryzen 7 7800X3D there is still CPU time to spare.
