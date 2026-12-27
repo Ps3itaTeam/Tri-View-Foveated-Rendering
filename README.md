@@ -79,8 +79,12 @@ Tested only on PS VR2 with an AMD RX 7900 XTX. Other headsets and GPUs (NVIDIA i
 
 ## Installation
 
+> [!IMPORTANT]
+> **Playing RE2? Get [RE2VR Embraced Triview](https://www.nexusmods.com/residentevil22019/mods/3406).** It is the RE2VR Embraced gameplay mod with TRI-VIEW already built in: one download, nothing else to install. Embraced is based on RE2VR Mod Reloaded, but it is newer, with fixes and new features.
+
 1. **Install the VR gameplay overhaul mod for your game first:**
-   - RE2: First unzip [**VR.zip**](https://github.com/praydog/REFramework-nightly/releases/download/nightly-01451-22c713cef9372b918c08d3c0550fcec0ea6714e4/VR.zip) and copy reframework folder next to the re2.exe then install [**RE2VR Mod Reloaded**](https://www.nexusmods.com/residentevil22019/mods/2483)
+   - **RE2 (recommended): [RE2VR Embraced Triview](https://www.nexusmods.com/residentevil22019/mods/3406)** by Strathean. **This single download already includes everything:** TRI-VIEW and the RE2VR Embraced gameplay mod. Follow the installation steps on its page and skip the steps below.
+   - RE2 (alternative, the older gameplay mod): First unzip [**VR.zip**](https://github.com/praydog/REFramework-nightly/releases/download/nightly-01451-22c713cef9372b918c08d3c0550fcec0ea6714e4/VR.zip) and copy reframework folder next to the re2.exe then install [**RE2VR Mod Reloaded**](https://www.nexusmods.com/residentevil22019/mods/2483)
    - RE4: [**RE4VR**](https://talemann-vr.com/RE4/) by Talemann
    - RE7: [**RE7VR Reloaded**](https://www.nexusmods.com/residentevil7/mods/309) 
 
@@ -108,8 +112,8 @@ Delete the two TRI-VIEW files and rename the `.orig` files back to their origina
 
 - **RE4VR (Talemann):** TRI-VIEW is a fork of Talemann's REFramework, so RE4VR works without any limitation.
 - **RE7VR Reloaded:** it comes with its own settings plugin that overwrites REFramework's configuration file at every start. That sets DLSS, which crashes the game on this build. TRI-VIEW recognizes the plugin and stops it from changing the configuration, and keeps all of the mod's other features working.
+- **RE2VR Embraced (recommended for RE2):** download [**RE2VR Embraced Triview**](https://www.nexusmods.com/residentevil22019/mods/3406), which already includes both Embraced and TRI-VIEW. Don't copy the TRI-VIEW files from this repository over it: they don't contain Embraced's changes.
 - **RE2VR Mod Reloaded:** You just need to unzip VR.zip first and then copy the reframework folder next to re2.exe, and it should just work.
-- **RE2VR Embraced:** from what I've read, this newer RE2 mod builds part of itself into REFramework, so it is probably not fully compatible with TRI-VIEW. If you want to use it, talk to its author about making the two work together.
 
 ---
 
